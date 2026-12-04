@@ -400,6 +400,37 @@ final class CommandCenter: ObservableObject {
         return (Self.pastTense(best.title), problem)
     }
 
+    /// A one-step command Murmur is sure of and can just do ("open Spotify", "pause", "volume 30"):
+    /// the agent runs these at once, without a round trip to the AI.
+    func instant(_ text: String) -> CommandSuggestion? {
+        guard let best = CommandParser.best(for: text, context: voiceContext), CommandParser.isSure(best, for: text),
+              !best.action.needsConfirmation else { return nil }
+        switch best.action {
+        case .openApp, .media, .volume, .timer, .play: return best
+        default: return nil
+        }
+    }
+
+    /// Runs one from `instant`; returns what was done, or the problem.
+    func runInstant(_ suggestion: CommandSuggestion, text: String) async -> (text: String, ok: Bool) {
+        let problem = await perform(suggestion.action)
+        record(text: text, title: suggestion.title, ok: problem == nil)
+        if case .openApp(let app) = suggestion.action { usage[app.name, default: 0] += 1; defaults.set(usage, forKey: "commandUsage") }
+        return problem.map { ($0, false) } ?? (Self.pastTense(suggestion.title) + ".", true)
+    }
+
+    /// One of Murmur's commands, asked for by the agent in plain words ("play Drake on Spotify").
+    /// Only what Commands is sure of runs; anything that can't be undone waits for `confirm`.
+    func runForAgent(_ text: String, confirm: (String) async -> Bool) async -> (text: String, ok: Bool) {
+        guard let best = CommandParser.best(for: text, context: voiceContext), CommandParser.isSure(best, for: text) else {
+            return ("Murmur has no command for “\(text)”. Use the other tools.", false)
+        }
+        if best.action.needsConfirmation, !(await confirm(best.title)) { return ("The user said no to “\(best.title)”.", false) }
+        let problem = await perform(best.action)
+        record(text: text, title: best.title, ok: problem == nil)
+        return problem.map { ($0, false) } ?? ("Done: \(Self.pastTense(best.title)).", true)
+    }
+
     /// The first ID of exactly `length` letters and digits (plus `extra`) right after `marker` in a page.
     nonisolated static func id(in page: String, after marker: String, length: Int, extra: String) -> String? {
         var rest = page[...]

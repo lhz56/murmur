@@ -78,6 +78,43 @@ import AppKit
         bubble("ask-steps-done")
         asks.seed(phase: .done, heard: "open t3 code", outcomes: [.init(title: "", problem: "Couldn’t find “launch notes” on screen.")], plan: plan, planAt: 1)
         bubble("ask-steps-problem")
+
+        // The agent: the pill at the top, cards building along the top left.
+        let agent = model.agent
+        let desktop = LinearGradient(colors: [Color(red: 0.42, green: 0.2, blue: 0.62), Color(red: 0.22, green: 0.18, blue: 0.55),
+                                              Color(red: 0.7, green: 0.32, blue: 0.62)], startPoint: .topLeading, endPoint: .bottomTrailing)
+        func session(_ name: String) {
+            shoot(name, ZStack(alignment: .top) {
+                desktop
+                AgentShelf(session: agent).frame(maxWidth: .infinity, alignment: .leading).padding(.top, 50)
+                AgentPill(session: agent, speech: model.speech).padding(.top, 2)
+            }, size: CGSize(width: 1240, height: 470))
+        }
+        var november = AgentCard(id: "nov", kind: .bars, title: "November", subtitle: "Numbers · Revenue 2026", status: "Best month yet", icon: "Numbers")
+        november.stats = [.init(value: "$412K", label: "revenue"), .init(value: "+18%", label: "on October"), .init(value: "31", label: "renewals due")]
+        november.bars = [86, 92, 88, 101, 97, 94, 108, 123].enumerated().map { .init(label: ["Oct 6", "", "", "", "", "", "", "Nov 24"][$0.offset], value: $0.element, highlight: $0.offset == 7) }
+        november.done = true
+        var renewals = AgentCard(id: "risk", kind: .list, title: "Renewals at risk", subtitle: "From your CRM sheet", status: "3 at risk", icon: "exclamationmark.triangle")
+        renewals.items = [.init(title: "Northwind", detail: "$18.4K · Dec 7", state: "flag"), .init(title: "Halcyon Clinics", detail: "$6.2K · Dec 14", state: "flag"),
+                          .init(title: "Tailspin Data", detail: "$7.2K · Jan 4", state: "flag")]
+        var draft = AgentCard(id: "dana", kind: .draft, title: "Renewal to Dana", subtitle: "Mail · to Northwind", status: "Drafting", icon: "Mail")
+        draft.to = "Dana Reyes"; draft.subject = "Your renewal, same terms"
+        draft.body = "Hi Dana, your renewal is ready: 24 seats for 12 months at $18,400 a year, with the same 15% as last time. The order form is attached."
+        agent.seed(phase: .listening, heard: "Hey, how did November go?")
+        session("agent-listening")
+        agent.seed(phase: .working, request: "Which renewals are at risk?", reply: "Best month yet. $412K, up 18%.", activity: "Reading Numbers",
+                   cards: [november], working: true)
+        session("agent-working")
+        draft.asking = "Send"
+        agent.seed(phase: .listening, reply: "Done. Ready to send.", cards: [november, renewals, draft],
+                   approval: .init(question: "Send the renewal to Dana?", button: "Send", card: "dana"))
+        session("agent-approval")
+        var sent = draft; sent.asking = nil; sent.done = true; sent.status = "Sent"; sent.subtitle = "Sent at 9:42"
+        var desk2 = AgentCard(id: "log", kind: .progress, title: "Invoices 2026", subtitle: "Numbers", status: "Adding a row", icon: "Numbers")
+        desk2.items = [.init(title: "Find the invoices sheet", detail: "", state: "done"), .init(title: "Add Northwind, $18,400", detail: "", state: "working"),
+                       .init(title: "Mark it Sent", detail: "", state: "")]
+        agent.seed(phase: .working, reply: "On it.", activity: "Working in Numbers", cards: [november, sent, desk2], working: true)
+        session("agent-progress")
         model.speech.liveText = "where do I turn on automatic signing"
         asks.seed(phase: .listening)
         bubble("ask-listening")

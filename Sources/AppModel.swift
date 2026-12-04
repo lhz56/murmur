@@ -104,6 +104,8 @@ final class AppModel: ObservableObject {
     let commands: CommandCenter
     /// Ask: questions about your screen, answered by ChatGPT or Claude.
     let assistant: AssistantCenter
+    /// Talk while you work: Space + ↓ opens a session with your AI plan as the agent.
+    let agent: AgentSession
     /// True while the speech engine is capturing a spoken command, not a dictation.
     private(set) var commandListening = false
     /// The microphone is still starting for a command.
@@ -199,6 +201,7 @@ final class AppModel: ObservableObject {
         meetings = MeetingCenter(root: root, defaults: preferences.defaults, canWrite: !preview)
         commands = CommandCenter(defaults: preferences.defaults)
         assistant = AssistantCenter(defaults: preferences.defaults)
+        agent = AgentSession(assistant: assistant, defaults: preferences.defaults)
         do { storage = try HistoryStorage(root: root) }
         catch {
             storage = HistoryStorage(unpreparedRoot: root)
@@ -218,6 +221,7 @@ final class AppModel: ObservableObject {
         configureMeetings()
         configureCommands()
         configureAssistant()
+        configureAgent()
         // Only the recording phase affects library-wide controls. Meter, clock and
         // live-text updates arrive many times per second; the views that show them
         // observe `speech` and `microphoneCheck` directly, so the library list and
@@ -285,6 +289,10 @@ final class AppModel: ObservableObject {
             Task { await assistant.yieldMicrophone(); toggleRecording() }
             return
         }
+        if commandListening, agent.listeningOnItsOwn {
+            Task { await agent.yieldMicrophone(); toggleRecording() }
+            return
+        }
         guard !isTestingFn, !commandListening else { return }
         if speech.phase == .recording {
             queueFinish()
@@ -308,6 +316,10 @@ final class AppModel: ObservableObject {
     func handleFn(_ action: FnKeyState.Action) {
         if commandListening, assistant.autoListening, action == .startHold || action == .toggle {
             Task { await assistant.yieldMicrophone(); handleFn(action) }
+            return
+        }
+        if commandListening, agent.listeningOnItsOwn, action == .startHold || action == .toggle {
+            Task { await agent.yieldMicrophone(); handleFn(action) }
             return
         }
         guard !isTestingFn, !commandListening else { return }
@@ -1260,6 +1272,32 @@ extension AppModel {
         center.selectedText = { [weak self] in self?.commands.selectedTextProvider() }
         center.playSound = { [weak self] name in self?.playSound(name) }
         center.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }.store(in: &subscriptions)
+    }
+
+    private func configureAgent() {
+        let session = agent
+        session.startListening = { [weak self] in try await self?.startCommandListening() }
+        session.finishListening = { [weak self] in try await self?.finishCommandListening() ?? "" }
+        session.cancelListening = { [weak self] in await self?.cancelCommandListening() }
+        session.liveTranscript = { [weak self] in self?.speech.liveText ?? "" }
+        session.inputLevel = { [weak self] in self?.speech.level ?? 0 }
+        session.playSound = { [weak self] name in self?.playSound(name) }
+        let toolbox = session.toolbox
+        toolbox.commands = commands
+        // Types where the text cursor is now (the agent moves it), borrowing the clipboard.
+        toolbox.typeText = { [weak self] words in
+            guard let self else { return "Murmur is closing." }
+            guard let destination = textInsertion.captureDestination() else { return "Click into a text box first." }
+            let pasteboard = NSPasteboard.general
+            guard let borrowed = PasteboardSnapshot(pasteboard) else { return "The clipboard is too large to borrow." }
+            pasteboard.clearContents()
+            pasteboard.setString(words, forType: .string)
+            let written = pasteboard.changeCount
+            let result = await textInsertion.insert(words, into: destination)
+            if pasteboard.changeCount == written { borrowed.restore(to: pasteboard) }
+            if case .inserted = result { return nil }
+            return result.message
+        }
     }
 
     /// Records a spoken command with the same engine as dictation, without

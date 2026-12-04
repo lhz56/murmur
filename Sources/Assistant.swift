@@ -820,6 +820,9 @@ final class AssistantCenter: NSObject, ObservableObject {
 
     func stopSpeaking() { stopVoices() }
 
+    /// Says one sentence in Murmur's voice (the agent talks through here).
+    func speak(_ sentence: String) { say(sentence) }
+
     private func stopVoices() {
         synthesizer.stopSpeaking(at: .immediate)
         natural.stop()

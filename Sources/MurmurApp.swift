@@ -91,6 +91,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var promptPanel: FloatingPanel!
     private var pillPanel: FloatingPanel!
     private var askPanel: FloatingPanel!
+    private var agentPill: FloatingPanel!
+    private var agentShelf: FloatingPanel!
+    private var agentScreen: NSScreen?
     private let pointer = PointerOverlay()
     /// This press finished a hands-free question, so its release does nothing more.
     private var askPressSent = false
@@ -135,6 +138,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         makePalette()
         makeMeetingPanels()
         makeAskPanel()
+        makeAgentPanels()
         makeStatusItem()
         model.showWindow = { [weak self] in self?.openLibrary() }
         UNUserNotificationCenter.current().delegate = self
@@ -147,8 +151,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         model.onRecordingChanged = { [weak self] recording in
             guard let self else { return }
             if recording, model.preferences.duckAudio { ducking?.duck() } else if !recording { ducking?.restore() }
-            self.shortcut.setRecording(recording)
+            self.shortcut.setRecording(recording || self.model.agent.isOn)
             self.updateStatusItem(recording: recording || self.model.meetings.liveID != nil)
+        }
+        AgentInput.escapeShortcut = { [weak self] on in
+            guard let self else { return }
+            self.shortcut.setRecording(on && (self.model.agent.isOn || self.model.speech.phase == .recording))
         }
         shortcut.onToggle = { [weak self] in self?.model.toggleRecording() }
         commandChord.onChord = { [weak self] down in self?.commandKey(down) }
@@ -165,7 +173,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         shortcut.onEscape = { [weak self] in
             guard let self else { return }
-            if model.assistant.isActive { model.assistant.cancel() } else { model.cancelRecording() }
+            if model.agent.isOn { model.agent.cancel() }
+            else if model.assistant.isActive { model.assistant.cancel() } else { model.cancelRecording() }
         }
         shortcut.onPasteLast = { [weak self] in self?.model.pasteLastTranscript() }
         shortcut.onEdit = { [weak self] in self?.model.toggleEditRecording() }
@@ -236,7 +245,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             RequestTrace.enabled = true
             DistributedNotificationCenter.default().addObserver(forName: .init("app.murmur.debug.request"), object: nil, queue: .main) { [weak self] note in
                 guard let text = note.object as? String else { return }
-                MainActor.assumeIsolated { self?.model.assistant.debugRun(text) }
+                MainActor.assumeIsolated {
+                    guard let model = self?.model else { return }
+                    if model.agent.enabled { model.agent.debugRun(text) } else { model.assistant.debugRun(text) }
+                }
+            }
+            let recorder = DebugRecorder()
+            DistributedNotificationCenter.default().addObserver(forName: .init("app.murmur.debug.record"), object: nil, queue: .main) { note in
+                let path = note.object as? String ?? ""
+                Task { @MainActor in
+                    if path == "stop" { await recorder.stop() } else { await recorder.start(URL(fileURLWithPath: path)) }
+                }
             }
             DistributedNotificationCenter.default().addObserver(forName: .init("app.murmur.debug.survey"), object: nil, queue: .main) { note in
                 guard let name = note.object as? String else { return }
@@ -402,6 +421,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private func commandKey(_ down: Bool) {
         let assistant = model.assistant
         guard assistant.enabled else { paletteKey(down); return }
+        if model.agent.enabled { agentKey(down); return }
         let now = ProcessInfo.processInfo.systemUptime
         if down {
             guard commandKeyDownAt == nil else { return }
@@ -429,6 +449,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             if assistant.isListening { assistant.end() }
         }
     }
+
+    /// Space + ↓ with the agent: hold to talk (a session opens, and stays open until End
+    /// or Esc), let go to send. A quick tap with no session open is the palette, to type.
+    private func agentKey(_ down: Bool) {
+        let agent = model.agent
+        let now = ProcessInfo.processInfo.systemUptime
+        if down {
+            guard commandKeyDownAt == nil else { return }
+            commandKeyDownAt = now
+            agentWasOn = agent.isOn
+            pendingToggleClose = palette.isVisible
+            // Dictating, or a meeting has the microphone: one job at a time.
+            guard model.activeID == nil, agent.isOn || (model.speech.phase == .idle && !model.commandListening) else { return }
+            agent.begin()
+        } else {
+            let held = commandKeyDownAt.map { now - $0 } ?? 0
+            commandKeyDownAt = nil
+            let toggling = pendingToggleClose
+            pendingToggleClose = false
+            if held < 0.2, !agentWasOn {
+                agent.endSession()
+                if toggling { hidePalette() } else { showPalette() }
+                return
+            }
+            if palette.isVisible { hidePalette() }
+            agent.end()
+        }
+    }
+    private var agentWasOn = false
 
     /// Space + ↓ when Ask is turned off: the Commands palette, as before.
     private func paletteKey(_ down: Bool) {
@@ -525,11 +574,85 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     @objc private func askAboutScreen() {
+        if model.assistant.enabled, model.agent.enabled {
+            if model.agent.isOn { model.agent.endSession() }
+            else if model.speech.phase == .idle, model.activeID == nil, !model.commandListening { model.agent.start() }
+            return
+        }
         let assistant = model.assistant
         if assistant.isListening { assistant.end(); return }
         guard assistant.enabled else { model.settingsPane = .assistant; openSettings(); return }
         guard model.speech.phase == .idle, model.activeID == nil, !model.commandListening else { return }
         assistant.begin(handsFree: true)
+    }
+
+    // MARK: The agent's pill and cards
+
+    private func makeAgentPanels() {
+        func make(_ view: some View) -> FloatingPanel {
+            let panel = FloatingPanel(contentRect: NSRect(x: 0, y: 0, width: 10, height: 10), styleMask: [.borderless, .nonactivatingPanel],
+                                      backing: .buffered, defer: false)
+            panel.isFloatingPanel = true; panel.level = .statusBar
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+            panel.backgroundColor = .clear; panel.isOpaque = false; panel.hasShadow = false
+            panel.hidesOnDeactivate = false
+            panel.contentView = NSHostingView(rootView: view)
+            return panel
+        }
+        let session = model.agent
+        agentPill = make(AgentPill(session: session, speech: model.speech))
+        agentShelf = make(AgentShelf(session: session))
+        session.show = { [weak self] in self?.showAgent() }
+        session.hide = { [weak self] in self?.hideAgent() }
+        session.clearPointer = { [weak self] in self?.pointer.clear() }
+        session.toolbox.pointAt = { [weak self] point, label in self?.pointer.point(at: point, label) }
+        session.toolbox.pressed = { [weak self] point in self?.pointer.press(at: point, ok: true) }
+        session.$working.sink { [weak self] working in self?.pointer.busy = working }.store(in: &subscriptions)
+        // Cards come and go: the windows follow their content, so nothing else on screen is blocked.
+        session.objectWillChange.sink { [weak self] in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.layoutAgent() } }
+        }.store(in: &subscriptions)
+    }
+
+    private func showAgent() {
+        agentScreen = ScreenGrab.currentScreen
+        layoutAgent()
+        agentPill.alphaValue = 1; agentShelf.alphaValue = 1
+        agentPill.orderFrontRegardless()
+        agentShelf.orderFrontRegardless()
+        shortcut.setRecording(true)
+        pointer.setCompanion(true)
+    }
+
+    private func hideAgent() {
+        pointer.setCompanion(false)
+        pointer.clear()
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = 0.18
+            agentPill.animator().alphaValue = 0
+            agentShelf.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, !self.model.agent.isOn else { return }
+                self.agentPill.orderOut(nil); self.agentShelf.orderOut(nil)
+            }
+        })
+        if model.speech.phase != .recording { shortcut.setRecording(false) }
+    }
+
+    private func layoutAgent() {
+        guard model.agent.isOn, let screen = agentScreen ?? NSScreen.main else { return }
+        let visible = screen.visibleFrame
+        if let view = agentPill.contentView {
+            let size = view.fittingSize
+            let frame = NSRect(x: (screen.frame.midX - size.width / 2).rounded(), y: visible.maxY - size.height + 4, width: size.width, height: size.height)
+            if agentPill.frame != frame { agentPill.setFrame(frame, display: true) }
+        }
+        if let view = agentShelf.contentView {
+            let size = model.agent.cards.isEmpty ? .zero : view.fittingSize
+            let frame = NSRect(x: visible.minX + 4, y: visible.maxY - 46 - size.height, width: max(size.width, 1), height: max(size.height, 1))
+            if agentShelf.frame != frame { agentShelf.setFrame(frame, display: true) }
+        }
     }
 
     // MARK: Meeting panels

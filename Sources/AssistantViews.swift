@@ -327,20 +327,21 @@ struct FlowRow: Layout {
 
 // MARK: Pointing
 
-/// Flies a cursor to what the answer is talking about, locks a ring onto it, and
-/// shows Murmur's own clicks. Every frame is worked out from the clock (not left
-/// to implicit animations), so it stays crisp and quick at 120 Hz. Lives in a
-/// click-through window over each screen, so it never gets in your way.
+/// Murmur's companion pointer: a small glowing triangle that sits by your mouse
+/// while a session is on, glides off to point at what Murmur means or is about to
+/// press, says what it is in a small bubble, and comes back. Your own mouse is
+/// never moved for it. Every frame is worked out from the clock, and it lives in
+/// click-through windows, so it's smooth and never in your way.
 @MainActor
 final class PointerOverlay: ObservableObject {
     struct Mark: Identifiable, Equatable {
         let id = UUID()
         let point: CGPoint
         let label: String
-        /// When the cursor gets there and the ring locks on.
+        /// When the pointer gets there.
         let lands: TimeInterval
     }
-    /// One flight of the cursor, in global AppKit coordinates.
+    /// One flight, in global AppKit coordinates (y up). Points are where the tip goes.
     struct Leg: Equatable {
         let from: CGPoint, to: CGPoint, start: TimeInterval, duration: TimeInterval
         var end: TimeInterval { start + duration }
@@ -351,42 +352,94 @@ final class PointerOverlay: ObservableObject {
     @Published private(set) var legs: [Leg] = []
     @Published private(set) var presses: [Press] = []
     @Published private(set) var clearedAt: TimeInterval?
+    /// On for a whole session: the pointer keeps you company by the mouse.
+    @Published private(set) var companion = false
+    /// Murmur is working: the pointer breathes.
+    @Published var busy = false
     private var panels: [NSPanel] = []
     private var hideTask: Task<Void, Never>?
 
+    /// Following the mouse: where the tip is now (smoothed), and when that was worked out.
+    private var resting: CGPoint?
+    private var restedAt: TimeInterval = 0
+    /// For the frame renderer: a fixed mouse position instead of the real one.
+    var mouseOverride: CGPoint?
+
     nonisolated static var now: TimeInterval { CACurrentMediaTime() }
-    /// How long a ring stays on its own before the cursor hops to the next one.
+    /// How long it stays on one thing before hopping to the next.
     static let dwell: TimeInterval = 0.42
+    /// Where it sits by the mouse: a little below and to the right, pointing back at it.
+    static let besideMouse = CGVector(dx: 13, dy: -15)
 
     /// Off for the frame renderer, which draws without any windows.
     var onScreen = true
+
+    var mouse: CGPoint { mouseOverride ?? NSEvent.mouseLocation }
+    var home: CGPoint { CGPoint(x: mouse.x + Self.besideMouse.dx, y: mouse.y + Self.besideMouse.dy) }
+
+    func setCompanion(_ on: Bool, now: TimeInterval = PointerOverlay.now) {
+        guard on != companion else { return }
+        companion = on
+        resting = nil
+        if on {
+            hideTask?.cancel()
+            restedAt = now
+            bringForward()
+        } else if marks.isEmpty, presses.isEmpty {
+            hidePanels()
+        }
+    }
 
     func show(_ points: [(CGPoint, String)], now: TimeInterval = PointerOverlay.now, from mouse: CGPoint? = nil) {
         if clearedAt != nil { reset() }
         let new = points.dropFirst(marks.count)
         guard !new.isEmpty else { return }
         hideTask?.cancel()
-        var from = legs.last?.to ?? mouse ?? NSEvent.mouseLocation
-        var start = legs.last.map { max(now, $0.end + Self.dwell) } ?? now
+        let flying = legs.last.map { now < $0.end } ?? false
+        var from = flying ? legs.last!.to : (mouse ?? spot(at: now))
+        var start = flying ? legs.last!.end + Self.dwell : now
+        if !flying, !marks.isEmpty, let last = legs.last { start = max(now, last.end + Self.dwell) }
         for (point, label) in new {
-            let duration = Self.flightTime(from, point)
-            legs.append(Leg(from: from, to: point, start: start, duration: duration))
-            // The ring locks on as the cursor visibly arrives (the curve is ~95% there by then).
-            marks.append(Mark(point: point, label: label, lands: start + duration * 0.6))
-            from = point; start += duration + Self.dwell
+            let to = Self.aside(point)
+            let duration = Self.flightTime(from, to)
+            legs.append(Leg(from: from, to: to, start: start, duration: duration))
+            marks.append(Mark(point: point, label: label, lands: start + duration * 0.7))
+            from = to; start += duration + Self.dwell
         }
+        resting = nil
         bringForward()
     }
 
     /// Murmur pressed something (or refused to): show it right where it happened.
     func press(at point: CGPoint, ok: Bool, now: TimeInterval = PointerOverlay.now) {
         guard clearedAt == nil else { return }
+        presses.removeAll { now - $0.at > 1 }
         presses.append(Press(point: point, at: now, ok: ok))
         bringForward()
     }
 
     func clear(now: TimeInterval = PointerOverlay.now) {
         guard !marks.isEmpty || !presses.isEmpty, clearedAt == nil else { return }
+        if companion {
+            // Glide back to the mouse; the bubble and highlight fade on the way.
+            let here = spot(at: now)
+            clearedAt = now
+            hideTask?.cancel()
+            hideTask = Task {
+                try? await Task.sleep(for: .milliseconds(240))
+                guard !Task.isCancelled, clearedAt == now else { return }
+                marks = []; presses = []; clearedAt = nil
+                legs = [Leg(from: here, to: home, start: Self.now, duration: Self.flightTime(here, home))]
+                resting = nil
+            }
+            if !onScreen {   // the renderer drives time itself
+                hideTask?.cancel()
+                marks = []; presses = []; clearedAt = nil
+                legs = [Leg(from: here, to: home, start: now, duration: Self.flightTime(here, home))]
+                resting = nil
+            }
+            return
+        }
         clearedAt = now
         guard onScreen else { return }
         hideTask?.cancel()
@@ -394,11 +447,19 @@ final class PointerOverlay: ObservableObject {
             try? await Task.sleep(for: .milliseconds(260))
             guard !Task.isCancelled else { return }
             reset()
-            for panel in panels { panel.orderOut(nil) }
+            if !companion { hidePanels() }
         }
     }
 
-    func reset() { marks = []; legs = []; presses = []; clearedAt = nil }
+    func reset() { marks = []; legs = []; presses = []; clearedAt = nil; resting = nil }
+
+    /// Point at one new thing, straight from wherever the pointer is now (no trip home in between).
+    func point(at point: CGPoint, _ label: String, now: TimeInterval = PointerOverlay.now) {
+        let here = spot(at: now)
+        hideTask?.cancel()
+        marks = []; legs = []; clearedAt = nil
+        show([(point, label)], now: now, from: here)
+    }
 
     private func bringForward() {
         guard onScreen else { return }
@@ -406,29 +467,46 @@ final class PointerOverlay: ObservableObject {
         for panel in panels { panel.orderFrontRegardless() }
     }
 
+    private func hidePanels() { for panel in panels { panel.orderOut(nil) } }
+
+    /// The tip stops just below-right of the spot, pointing at it, so the thing itself stays visible.
+    static func aside(_ point: CGPoint) -> CGPoint { CGPoint(x: point.x + 9, y: point.y - 9) }
+
     /// Short hops are quick; long ones take a little longer, never sluggish.
     static func flightTime(_ a: CGPoint, _ b: CGPoint) -> TimeInterval {
-        min(0.6, max(0.3, 0.24 + hypot(b.x - a.x, b.y - a.y) / 3800))
+        min(0.55, max(0.26, 0.2 + hypot(b.x - a.x, b.y - a.y) / 4200))
     }
 
-    /// Where the cursor is at time `t` (global coordinates).
-    func cursor(at t: TimeInterval) -> CGPoint? {
-        guard let first = legs.first else { return nil }
-        if t <= first.start { return first.from }
-        for leg in legs where t < leg.end {
+    var isVisible: Bool { companion || !legs.isEmpty || !presses.isEmpty }
+
+    /// Where the tip is at time `t` (global coordinates), or nil when there's nothing to show.
+    func spot(at t: TimeInterval) -> CGPoint {
+        if let leg = legs.first(where: { t < $0.end }) {
             return t < leg.start ? leg.from : Self.position(leg, t)
         }
-        return legs.last?.to
+        if !marks.isEmpty, clearedAt == nil || !companion, let last = legs.last { return last.to }
+        guard companion else { return legs.last?.to ?? home }
+        // By the mouse: follow it with a little lag, so it feels attached but alive.
+        let target = home
+        let start = resting ?? legs.last?.to ?? target
+        let dt = max(0, min(0.1, t - restedAt))
+        let k = 1 - exp(-dt * 16)
+        let next = CGPoint(x: start.x + (target.x - start.x) * k, y: start.y + (target.y - start.y) * k)
+        resting = next; restedAt = t
+        return next
     }
 
-    /// A gentle arc, critically damped: leaves fast, lands without wobble.
+    /// Kept for callers that only care while it's pointing.
+    func cursor(at t: TimeInterval) -> CGPoint? { legs.isEmpty && !companion ? nil : spot(at: t) }
+
+    /// A gentle arc that leaves quickly and settles without wobble.
     static func position(_ leg: Leg, _ t: TimeInterval) -> CGPoint {
         let p = Motion.clamp((t - leg.start) / leg.duration)
-        let e = Motion.settle(p)
+        let e = Motion.settle(p, 6.5)
         let dx = leg.to.x - leg.from.x, dy = leg.to.y - leg.from.y, length = max(1, hypot(dx, dy))
         var nx = -dy / length, ny = dx / length
         if ny < 0 { nx = -nx; ny = -ny }                       // always bows upward
-        let bend = min(140, length * 0.16)
+        let bend = min(90, length * 0.12)
         let c = CGPoint(x: (leg.from.x + leg.to.x) / 2 + nx * bend, y: (leg.from.y + leg.to.y) / 2 + ny * bend)
         let u = 1 - e
         return CGPoint(x: u * u * leg.from.x + 2 * u * e * c.x + e * e * leg.to.x,
@@ -469,15 +547,15 @@ enum Motion {
     static func easeOut(_ p: Double) -> Double { let q = clamp(p); return 1 - pow(1 - q, 3) }
 }
 
-private let pointerPurple = Color(hex: 0x8E7DFF)
-private let pointerBlue = Color(hex: 0x7FB2FF)
+private let pointerBlue = Color(hex: 0x3D8BFF)
+private let pointerAmber = Color(hex: 0xF2B35B)
 
 private struct PointerScreen: View {
     @ObservedObject var overlay: PointerOverlay
     let frame: CGRect
 
     var body: some View {
-        TimelineView(.animation(paused: overlay.marks.isEmpty && overlay.presses.isEmpty)) { _ in
+        TimelineView(.animation(minimumInterval: 1.0 / 60, paused: !overlay.isVisible)) { _ in
             PointerFrame(overlay: overlay, frame: frame, t: PointerOverlay.now)
         }
         .frame(width: frame.width, height: frame.height, alignment: .topLeading)
@@ -494,255 +572,143 @@ struct PointerFrame: View {
     private func local(_ point: CGPoint) -> CGPoint { CGPoint(x: point.x - frame.minX, y: frame.maxY - point.y) }
     private var fade: Double { overlay.clearedAt.map { 1 - Motion.easeOut((t - $0) / 0.22) } ?? 1 }
 
-    /// How hard a press near `point` is squeezing right now (0…1), and whether it was refused.
-    private func squeeze(near point: CGPoint) -> (Double, Press?) {
-        guard let press = overlay.presses.last(where: { hypot($0.point.x - point.x, $0.point.y - point.y) < 40 && t >= $0.at }) else { return (0, nil) }
-        guard press.ok else { return (0, press) }      // refused: it shakes instead
-        let dt = t - press.at
-        let amount = dt < 0.06 ? dt / 0.06 : 1 - Motion.spring(dt - 0.06, 24, 0.5)
-        return (max(0, amount), press)
-    }
-    private typealias Press = PointerOverlay.Press
-
     var body: some View {
-        let cursor = overlay.cursor(at: t)
+        let tip = overlay.spot(at: t)
+        let shown = (overlay.companion || !overlay.legs.isEmpty) && frame.insetBy(dx: -30, dy: -30).contains(tip)
         ZStack(alignment: .topLeading) {
             Canvas { context, _ in
-                drawTrail(&context)
-                for mark in overlay.marks where t >= mark.lands { drawShockwave(&context, mark) }
-                for press in overlay.presses where t >= press.at { drawPress(&context, press) }
+                for mark in overlay.marks where t >= mark.lands { drawFocus(&context, mark) }
+                for press in overlay.presses where t >= press.at { drawRipple(&context, press) }
             }
-            ForEach(overlay.marks) { mark in
-                if t >= mark.lands, frame.insetBy(dx: -60, dy: -60).contains(mark.point) {
-                    ring(mark).position(local(mark.point))
-                }
-            }
-            if let cursor, frame.insetBy(dx: -2, dy: -2).contains(cursor), t >= (overlay.legs.first?.start ?? .infinity) {
-                cursorView(cursor)
-            }
+            .opacity(fade)
+            if shown { pointer(tip) }
         }
-        .opacity(fade)
     }
 
-    // MARK: Ring
+    // MARK: Pointer
 
-    private func ring(_ mark: PointerOverlay.Mark) -> some View {
-        let dt = t - mark.lands
-        let lock = Motion.spring(dt, 22, 0.52)                   // snaps in from wide to tight
-        let breath = dt > 0.55 ? sin((dt - 0.55) * .pi * 2 / 1.5) : 0
-        let (squeeze, press) = squeeze(near: mark.point)
-        let refused = press.map { !$0.ok } ?? false
-        let pressAge = press.map { t - $0.at } ?? 9
-        let shake = refused ? sin(pressAge * 46) * 7 * exp(-pressAge * 7) : 0
-        let scale = (1.75 - 0.75 * lock) * (1 + 0.035 * breath) * (1 - 0.24 * squeeze)
-        let tint = refused ? Color(hex: 0xF2B35B) : pointerPurple
-        let labelPop = Motion.spring(dt - 0.07, 20, 0.55)
-        let ok = press.map(\.ok) ?? false
-        let check = ok ? Motion.spring(pressAge - 0.1, 20, 0.5) : 0
-        return ZStack {
-            Circle().fill(RadialGradient(colors: [tint.opacity(0.2 + 0.08 * breath), .clear], center: .center, startRadius: 22, endRadius: 52))
-                .frame(width: 104, height: 104)
-            Circle().fill(tint.opacity(0.08 + 0.45 * squeeze)).frame(width: 40, height: 40)
-            Circle()
-                .stroke(AngularGradient(colors: refused ? [tint, tint] : [pointerPurple, pointerBlue, Color(hex: 0xC59BFF), pointerPurple],
-                                        center: .center, angle: .degrees(t * 120)), lineWidth: 3.2)
-                .frame(width: 46, height: 46)
-                .shadow(color: tint.opacity(0.7), radius: 8)
-            if !mark.label.isEmpty || overlay.marks.count > 1 {
-                Text(labelText(mark))
-                    .font(.system(size: 12, weight: .semibold)).foregroundStyle(.white)
-                    .padding(.horizontal, 10).frame(height: 26)
-                    .background(refused ? Color(hex: 0x9A6A22) : Color(hex: 0x5B4BDB), in: Capsule())
-                    .shadow(color: .black.opacity(0.3), radius: 6, y: 2)
-                    .fixedSize()
-                    .scaleEffect(0.6 + 0.4 * labelPop)
-                    .opacity(Motion.clamp((dt - 0.07) / 0.1))
-                    .offset(y: 40 - 8 * (1 - labelPop))
-            }
-            if check > 0 {
-                Image(systemName: "checkmark")
-                    .font(.system(size: 10, weight: .heavy)).foregroundStyle(.white)
-                    .frame(width: 20, height: 20)
-                    .background(Color(hex: 0x30D158), in: Circle())
-                    .shadow(color: Color(hex: 0x30D158).opacity(0.6), radius: 6)
-                    .scaleEffect(check)
-                    .offset(x: 19, y: -19)
-            }
-        }
-        .scaleEffect(scale)
-        .opacity(Motion.clamp(dt / 0.08))
-        .offset(x: shake)
-    }
-
-    private func labelText(_ mark: PointerOverlay.Mark) -> String {
-        let number = overlay.marks.count > 1 ? (overlay.marks.firstIndex(of: mark).map { "\($0 + 1)" }) : nil
-        return [number, mark.label.isEmpty ? nil : mark.label].compactMap { $0 }.joined(separator: " · ")
-    }
-
-    // MARK: Cursor
-
-    private func cursorView(_ cursor: CGPoint) -> some View {
-        let before = overlay.cursor(at: t - 1.0 / 120) ?? cursor
-        let vx = (cursor.x - before.x) * 120, vy = (before.y - cursor.y) * 120   // screen space, y down
+    private func pointer(_ tip: CGPoint) -> some View {
+        let before = overlay.legs.isEmpty ? tip : (overlay.legs.first { t - 1.0 / 60 < $0.end }.map { PointerOverlay.position($0, max($0.start, t - 1.0 / 60)) } ?? tip)
+        let vx = (tip.x - before.x) * 60, vy = (before.y - tip.y) * 60   // screen space, y down
         let speed = hypot(vx, vy)
-        // Lean the dart toward where it's flying (at rest it points up-left).
-        var lean = 0.0
-        if speed > 60 {
-            var turn = atan2(vy, vx) * 180 / .pi + 128.7
-            turn = (turn + 540).truncatingRemainder(dividingBy: 360) - 180
-            lean = Motion.clamp(turn * 0.4 * Motion.clamp(speed / 1600), -28, 28)
+        // In flight the tip leads; at rest it points up-left, like a cursor.
+        var turn = 0.0
+        if speed > 80 {
+            let heading = atan2(vy, vx) * 180 / .pi
+            turn = ((heading + 135) + 540).truncatingRemainder(dividingBy: 360) - 180
+            turn *= Motion.clamp((speed - 80) / 900)
         }
-        let (squeeze, _) = squeeze(near: cursor)
-        let start = overlay.legs.first?.start ?? t
-        // Once it lands, the cursor steps aside so you can see the control, and
-        // darts back in to press it.
-        var park = 0.0, sinceLanding = 9.0
-        if let landed = overlay.legs.last(where: { $0.start + $0.duration * 0.6 <= t }) {
-            sinceLanding = t - landed.start - landed.duration * 0.6
-            park = Motion.spring(sinceLanding - 0.05, 15, 0.75)
-            if let next = overlay.legs.first(where: { $0.start > landed.start }) { park *= 1 - Motion.clamp((t - next.start) / 0.09) }
+        // A press: a quick squeeze. Refused: a little shake, in amber.
+        let press = overlay.presses.last { t >= $0.at && t - $0.at < 0.6 }
+        let age = press.map { t - $0.at } ?? 9
+        let squeeze = press?.ok == true ? (age < 0.07 ? age / 0.07 : max(0, 1 - Motion.spring(age - 0.07, 22, 0.6))) : 0
+        let refused = press.map { !$0.ok } ?? false
+        let shake = refused ? sin(age * 44) * 5 * exp(-age * 6) : 0
+        let breath = overlay.busy ? 0.5 + 0.5 * sin(t * 2 * .pi / 1.4) : 0
+        let first = min(overlay.legs.first?.start ?? t, t)
+        let appear = overlay.companion && overlay.legs.isEmpty ? 1 : Motion.spring(t - first, 20, 0.7)
+        let scale: Double = (1 - 0.18 * squeeze) * (0.6 + 0.4 * appear) * (1 + 0.05 * breath)
+        let glow: Double = 0.55 + 0.35 * breath
+        let spot = local(tip)
+        let x: Double = spot.x + 130 + shake, y: Double = spot.y + 30
+        return ZStack(alignment: .topLeading) {
+            PointerTriangle(tint: refused ? pointerAmber : pointerBlue, glow: glow)
+                .scaleEffect(scale, anchor: .topLeading)
+                .rotationEffect(.degrees(turn), anchor: .topLeading)
+            bubble
         }
-        if let press = overlay.presses.last(where: { $0.ok && t >= $0.at && hypot($0.point.x - cursor.x, $0.point.y - cursor.y) < 40 }) {
-            let age = t - press.at
-            park *= age < 0.06 ? 1 - Motion.easeOut(age / 0.06) : Motion.spring(age - 0.3, 14, 0.75)
-        }
-        var spot = local(cursor)
-        spot.x += 31 * park; spot.y += 6 * park
-        let appear = Motion.spring(t - start, 20, 0.6)
-        // The name tag rides along in flight and while parked; it ducks out of the
-        // way when the cursor is on the target, so it never covers the label.
-        let flying = overlay.legs.contains { t >= $0.start && t < $0.start + $0.duration * 0.6 }
-        let tag = flying ? 1 : max(1 - Motion.clamp(sinceLanding / 0.08), Motion.clamp(park))
-        return AgentCursor(speed: speed, squeeze: squeeze, lean: lean, shimmer: t, tag: tag)
-            .scaleEffect(0.5 + 0.5 * appear, anchor: UnitPoint(x: AgentCursor.tip.x / AgentCursor.box.width, y: AgentCursor.tip.y / AgentCursor.box.height))
-            .opacity(Motion.clamp((t - start) / 0.08))
-            .position(x: spot.x - AgentCursor.tip.x + AgentCursor.box.width / 2, y: spot.y - AgentCursor.tip.y + AgentCursor.box.height / 2)
+        .frame(width: 260, height: 60, alignment: .topLeading)
+        .position(x: x, y: y)
     }
 
-    // MARK: Canvas effects
-
-    private func drawTrail(_ context: inout GraphicsContext) {
-        guard let leg = overlay.legs.first(where: { t > $0.start && t < $0.end + 0.12 }) else { return }
-        var previous = local(PointerOverlay.position(leg, min(t, leg.end)))
-        for k in 1...12 {
-            let tk = max(leg.start, min(t, leg.end) - Double(k) * 0.011)
-            let point = local(PointerOverlay.position(leg, tk))
-            let fresh = 1 - Double(k) / 12
-            let speed = hypot(point.x - previous.x, point.y - previous.y) / 0.011
-            let alpha = 0.5 * fresh * Motion.clamp(speed / 900) * (1 - Motion.clamp((t - leg.end) / 0.12))
-            if alpha > 0.01 {
-                var path = Path(); path.move(to: previous); path.addLine(to: point)
-                context.stroke(path, with: .color(Color(hex: 0xB9ADFF).opacity(alpha)),
-                               style: StrokeStyle(lineWidth: 2 + 7 * fresh, lineCap: .round))
-            }
-            previous = point
+    @ViewBuilder private var bubble: some View {
+        if let (text, since) = currentLabel() {
+            let pop: Double = Motion.spring(since, 20, 0.7)
+            let shown: Double = Motion.clamp(since / 0.12) * fade
+            PointerBubble(text: text)
+                .scaleEffect(0.85 + 0.15 * pop, anchor: .topLeading)
+                .opacity(shown)
+                .offset(x: 20, y: 17)
         }
     }
 
-    private func drawShockwave(_ context: inout GraphicsContext, _ mark: PointerOverlay.Mark) {
-        let center = local(mark.point)
-        for k in 0..<2 {
-            let q = (t - mark.lands - Double(k) * 0.09) / 0.5
-            guard q > 0, q < 1 else { continue }
-            let radius = 23 * (1 + 1.5 * Motion.easeOut(q))
-            context.stroke(Path(ellipseIn: CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)),
-                           with: .color(Color(hex: 0xB9ADFF).opacity(0.75 * (1 - q))), lineWidth: 0.5 + 2.5 * (1 - q))
-        }
+    /// The bubble: what it's pointing at, once it gets there.
+    private func currentLabel() -> (String, Double)? {
+        guard let mark = overlay.marks.last(where: { t >= $0.lands }) else { return nil }
+        // Gone while it hops to the next one.
+        if let next = overlay.marks.first(where: { $0.lands > mark.lands }), t >= next.lands - 0.4 { return nil }
+        let number = overlay.marks.count > 1 ? overlay.marks.firstIndex(of: mark).map { "\($0 + 1)" } : nil
+        let text = [number, mark.label.isEmpty ? nil : mark.label].compactMap { $0 }.joined(separator: " · ")
+        return text.isEmpty ? nil : (text, t - mark.lands)
     }
 
-    private func drawPress(_ context: inout GraphicsContext, _ press: Press) {
-        let center = local(press.point), dt = t - press.at
-        let color = press.ok ? Color.white : Color(hex: 0xF2B35B)
-        // two quick ripples
-        for k in 0..<2 {
-            let q = (dt - Double(k) * 0.07) / 0.42
-            guard q > 0, q < 1 else { continue }
-            let radius = 20 * (1 + 2 * Motion.easeOut(q))
-            context.stroke(Path(ellipseIn: CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)),
-                           with: .color((k == 0 ? color : pointerPurple).opacity(0.85 * (1 - q))), lineWidth: 0.5 + 3 * (1 - q))
-        }
-        // sparks, only for a real press
-        guard press.ok else { return }
-        let q = dt / 0.36
+    // MARK: Canvas
+
+    /// A soft spot on the thing it means.
+    private func drawFocus(_ context: inout GraphicsContext, _ mark: PointerOverlay.Mark) {
+        let dt = t - mark.lands
+        let grow = Motion.spring(dt, 18, 0.8)
+        let r = 15 + 3 * grow
+        let c = local(mark.point)
+        let rect = CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)
+        context.fill(Path(ellipseIn: rect), with: .color(pointerBlue.opacity(0.14 * grow)))
+        context.stroke(Path(ellipseIn: rect), with: .color(pointerBlue.opacity(0.55 * grow)), lineWidth: 1.5)
+    }
+
+    /// One ripple where it pressed.
+    private func drawRipple(_ context: inout GraphicsContext, _ press: PointerOverlay.Press) {
+        let q = (t - press.at) / 0.45
         guard q > 0, q < 1 else { return }
-        let e = Motion.easeOut(q)
-        for k in 0..<8 {
-            let angle = Double(k) * .pi / 4 + .pi / 8
-            let r0 = 26 + 24 * e, r1 = r0 + 11 * (1 - q)
-            var path = Path()
-            path.move(to: CGPoint(x: center.x + cos(angle) * r0, y: center.y + sin(angle) * r0))
-            path.addLine(to: CGPoint(x: center.x + cos(angle) * r1, y: center.y + sin(angle) * r1))
-            context.stroke(path, with: .color(Color(hex: 0xD9D1FF).opacity(1 - q)), style: StrokeStyle(lineWidth: 2.4, lineCap: .round))
-        }
+        let c = local(press.point)
+        let r = 12 + 22 * Motion.easeOut(q)
+        context.stroke(Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)),
+                       with: .color((press.ok ? pointerBlue : pointerAmber).opacity(0.7 * (1 - q))), lineWidth: 2 * (1 - q) + 0.5)
     }
 }
 
-/// Murmur's own pointer: a gradient dart with a name tag, so it never looks like
-/// your mouse. The tip is the exact spot it means.
-struct AgentCursor: View {
-    let speed: Double
-    let squeeze: Double
-    let lean: Double
-    let shimmer: Double
-    var tag: Double = 1
+/// What the pointer is pointing at, in a small dark bubble beside it.
+struct PointerBubble: View {
+    let text: String
+    var body: some View {
+        Text(text)
+            .font(.system(size: 12, weight: .medium)).foregroundStyle(.white)
+            .lineLimit(1)
+            .padding(.horizontal, 9).frame(height: 24)
+            .background(Color(hex: 0x141821).opacity(0.92), in: Capsule())
+            .overlay(Capsule().stroke(pointerBlue.opacity(0.55), lineWidth: 1))
+            .shadow(color: .black.opacity(0.28), radius: 5, y: 2)
+            .fixedSize()
+    }
+}
 
-    static let box = CGSize(width: 120, height: 64)
-    static let tip = CGPoint(x: 6, y: 6)
-    private static let gradient = LinearGradient(colors: [Color(hex: 0xC4B5FF), Color(hex: 0x7C6CFF), Color(hex: 0x4F8BFF)],
-                                                 startPoint: .topLeading, endPoint: .bottomTrailing)
+/// The pointer itself: a small rounded triangle, tip at the top-left corner of its frame.
+struct PointerTriangle: View {
+    var tint: Color = pointerBlue
+    var glow: Double = 0.6
 
     var body: some View {
-        let stretch = 1 + min(0.14, speed / 20000)
-        let tipAnchor = UnitPoint(x: Self.tip.x / Self.box.width, y: Self.tip.y / Self.box.height)
         ZStack(alignment: .topLeading) {
-            ZStack(alignment: .topLeading) {
-                DartShape().fill(Color(hex: 0x7C6CFF).opacity(0.55)).blur(radius: 7 + min(6, speed / 450))
-                DartShape().fill(Self.gradient)
-                DartShape().fill(LinearGradient(colors: [.white.opacity(0.55), .clear], startPoint: .topLeading, endPoint: UnitPoint(x: 0.55, y: 0.6)))
-                DartShape().stroke(.white, style: StrokeStyle(lineWidth: 1.8, lineJoin: .round))
-            }
-            .frame(width: 24, height: 26)
-            .shadow(color: .black.opacity(0.35), radius: 2.5, y: 1.5)
-            .offset(x: Self.tip.x - 1.5, y: Self.tip.y - 1.5)
-            .scaleEffect(stretch * (1 - 0.22 * squeeze), anchor: tipAnchor)
-            .rotationEffect(.degrees(lean), anchor: tipAnchor)
-
-            nameTag
-                .offset(x: Self.tip.x + 17, y: Self.tip.y + 22)
-                .scaleEffect(tagScale, anchor: tipAnchor)
-                .opacity(tag)
+            RoundedTriangle().fill(tint.opacity(min(1, glow + 0.2))).blur(radius: 7).scaleEffect(1.15)
+            RoundedTriangle().fill(LinearGradient(colors: [tint.mix(with: .white, by: 0.35), tint],
+                                                  startPoint: .topLeading, endPoint: .bottomTrailing))
+            RoundedTriangle().stroke(.white.opacity(0.9), lineWidth: 1.2)
         }
-        .frame(width: Self.box.width, height: Self.box.height, alignment: .topLeading)
-    }
-
-    private var tagScale: Double { (0.7 + 0.3 * tag) * (1 - 0.08 * squeeze) }
-
-    private var nameTag: some View {
-        let dot: Double = 0.75 + 0.25 * sin(shimmer * 5)
-        return HStack(spacing: 5) {
-            Circle().fill(Color.white).frame(width: 5, height: 5).opacity(dot)
-            Text("Murmur").font(.system(size: 11, weight: .semibold)).foregroundStyle(Color.white)
-        }
-        .padding(.horizontal, 8).frame(height: 20)
-        .background(Self.gradient, in: Capsule())
-        .overlay(Capsule().stroke(Color.white.opacity(0.35), lineWidth: 0.8))
-        .shadow(color: Color(hex: 0x7C6CFF).opacity(0.5), radius: 6)
-        .fixedSize()
+        .frame(width: 21, height: 21)
+        .shadow(color: .black.opacity(0.25), radius: 1.5, y: 1)
     }
 }
 
-/// A sleek arrowhead, tip at the top-left corner (1.5, 1.5) of a 24×26 box.
-struct DartShape: Shape {
+/// A rounded arrowhead pointing up-left; the tip is at the frame's top-left corner.
+struct RoundedTriangle: Shape {
     func path(in rect: CGRect) -> Path {
-        let sx = rect.width / 24, sy = rect.height / 26
-        func p(_ x: Double, _ y: Double) -> CGPoint { CGPoint(x: rect.minX + x * sx, y: rect.minY + y * sy) }
+        let tip = CGPoint(x: rect.minX + 0.5, y: rect.minY + 0.5)
+        let right = CGPoint(x: rect.maxX, y: rect.minY + rect.height * 0.42)
+        let bottom = CGPoint(x: rect.minX + rect.width * 0.42, y: rect.maxY)
         var path = Path()
-        path.move(to: p(1.5, 1.5))
-        path.addLine(to: p(8.2, 23.6))
-        path.addQuadCurve(to: p(10.4, 23.2), control: p(9.3, 24.6))
-        path.addLine(to: p(12.4, 14.6))
-        path.addLine(to: p(21.4, 12.4))
-        path.addQuadCurve(to: p(21.5, 10.2), control: p(22.6, 11.3))
+        path.move(to: CGPoint(x: (tip.x + right.x) / 2, y: (tip.y + right.y) / 2))
+        path.addArc(tangent1End: right, tangent2End: bottom, radius: 3)
+        path.addArc(tangent1End: bottom, tangent2End: tip, radius: 3)
+        path.addArc(tangent1End: tip, tangent2End: right, radius: 1)
         path.closeSubpath()
         return path
     }
@@ -819,8 +785,20 @@ struct VoiceSettings: View {
 }
 
 /// Settings → Ask: who answers, which model, and the voice.
+/// Talk while you work, on or off.
+private struct AgentToggle: View {
+    @ObservedObject var agent: AgentSession
+    var body: some View {
+        Toggle(isOn: $agent.enabled) {
+            Text("Talk while you work")
+            Text("Space + ↓ opens a session: your plan does the work on your Mac (opens apps, reads the screen, clicks, types, works in Numbers, Mail and Notes), answers appear as cards, and you keep talking until you press End. Anything that sends, buys or deletes waits for your OK. Off: one question at a time, as before.")
+        }
+    }
+}
+
 struct AssistantSettings: View {
     @ObservedObject var center: AssistantCenter
+    var agent: AgentSession?
     @State private var status: AssistantStatus?
     @State private var screenAllowed = ScreenGrab.allowed
     private let voices = AssistantCenter.voices()
@@ -839,6 +817,7 @@ struct AssistantSettings: View {
                 Text("Ask about your screen")
                 Text("Hold Space + ↓ and talk: ask about your screen, or tell it what to do (“open Slack, go to general and type I’m in”). Things it can do itself happen instantly; questions go to your ChatGPT or Claude plan.")
             }
+            if let agent { AgentToggle(agent: agent).disabled(!center.enabled) }
         } footer: {
             Text("When you ask, that one screenshot and your words go to \(center.provider == .chatgpt ? "OpenAI" : "Anthropic") through your own \(center.provider.rawValue) plan. Your voice is turned into words on this Mac, and nothing is sent at any other time.")
                 .font(.system(size: 11)).foregroundStyle(Palette.muted).fixedSize(horizontal: false, vertical: true)

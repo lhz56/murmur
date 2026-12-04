@@ -83,7 +83,7 @@ struct SettingsView: View {
             heading("Vocabulary"); vocabularyPane
             heading("Snippets"); snippetsPane
             heading("Styles"); stylesPane
-        case .assistant: AssistantSettings(center: model.assistant)
+        case .assistant: AssistantSettings(center: model.assistant, agent: model.agent)
         }
     }
 

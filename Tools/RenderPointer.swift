@@ -16,27 +16,30 @@ import AppKit
         func spot(_ x: Double, _ y: Double) -> CGPoint { CGPoint(x: x, y: 1080 - y) }
         let overlay = PointerOverlay()
         overlay.onScreen = false
+        var mouse = spot(1180, 900)
+        overlay.mouseOverride = mouse
 
-        // A script: (time, action)
+        // A session: the pointer waits by the mouse, follows it, points at three things, presses, comes back.
         let toggle = spot(1758, 225), privacy = spot(800, 697), fileVault = spot(1290, 500), turnOn = spot(1700, 640)
         var script: [(Double, () -> Void)] = [
-            (0.4, { overlay.show([(toggle, "Bluetooth")], now: 0.4, from: spot(1180, 900)) }),
-            (1.55, { overlay.press(at: toggle, ok: true, now: 1.55) }),
-            (3.0, { overlay.clear(now: 3.0) }),
-            (3.4, { overlay.reset() }),
-            (3.6, { overlay.show([(privacy, "1 · Privacy & Security")], now: 3.6, from: spot(1300, 950)) }),
-            (4.9, { overlay.press(at: privacy, ok: true, now: 4.9) }),
-            (5.6, { overlay.clear(now: 5.6) }),
-            (5.95, { overlay.reset(); overlay.show([(fileVault, "2 · FileVault")], now: 5.95, from: privacy) }),
-            (7.2, { overlay.clear(now: 7.2) }),
-            (7.55, { overlay.reset(); overlay.show([(turnOn, "Turn On…")], now: 7.55, from: fileVault) }),
-            (8.6, { overlay.press(at: turnOn, ok: false, now: 8.6) }),
-            (10.0, { overlay.clear(now: 10.0) }),
+            (0.0, { overlay.setCompanion(true, now: 0) }),
+            (1.6, { overlay.busy = true; overlay.point(at: toggle, "Bluetooth", now: 1.6) }),
+            (2.5, { overlay.press(at: toggle, ok: true, now: 2.5) }),
+            (3.4, { overlay.point(at: privacy, "Privacy & Security", now: 3.4) }),
+            (4.4, { overlay.press(at: privacy, ok: true, now: 4.4) }),
+            (5.2, { overlay.point(at: fileVault, "FileVault", now: 5.2) }),
+            (6.4, { overlay.point(at: turnOn, "Turn On…", now: 6.4) }),
+            (7.3, { overlay.press(at: turnOn, ok: false, now: 7.3) }),
+            (8.4, { overlay.busy = false; overlay.clear(now: 8.4) }),
         ]
         let fps = 60.0, duration = 10.5
         for index in 0..<Int(duration * fps) {
             let t = Double(index) / fps
             while let first = script.first, first.0 <= t { first.1(); script.removeFirst() }
+            // You move the mouse a little at the start and at the end; the pointer follows.
+            if t < 1.4 { mouse = spot(1180 + 260 * Motion.easeOut(t / 1.4), 900 - 120 * Motion.easeOut(t / 1.4)) }
+            if t > 9.2 { mouse = spot(1440 - 300 * Motion.easeOut((t - 9.2) / 1.0), 780) }
+            overlay.mouseOverride = mouse
             let view = ZStack(alignment: .topLeading) {
                 Image(nsImage: backdrop).resizable().frame(width: 1920, height: 1080)
                 PointerFrame(overlay: overlay, frame: frame, t: t)
