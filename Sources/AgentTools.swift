@@ -536,7 +536,7 @@ final class AgentToolbox {
     private func open(_ target: String, in appName: String? = nil) async -> AgentToolResult {
         let target = target.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !target.isEmpty else { return AgentToolResult(text: "Say what to open.", ok: false) }
-        activity("Opening \(target)")
+        activity("Opening \(Self.displayName(target, app: appName))")
         var url: URL?
         if target.hasPrefix("/") || target.hasPrefix("~") {
             let path = (target as NSString).expandingTildeInPath
@@ -575,15 +575,41 @@ final class AgentToolbox {
 
     /// After opening something: let it come up, then show what's there, so the model can go on
     /// without spending a step on look.
+    /// Waits only as long as the new window takes: reads it every 150 ms until what's there stops
+    /// growing (a page that has loaded), at most 2.5 s, then hands back what's on screen.
     private func settled(_ note: String, page: Bool) async -> AgentToolResult {
-        try? await Task.sleep(for: .milliseconds(page ? 1200 : 500))
-        guard AXIsProcessTrusted(), let front = NSWorkspace.shared.frontmostApplication else { return AgentToolResult(text: note) }
-        var screen = reader.read(front, maxLines: 160, maxCharacters: 7_000)
-        if page, reader.nodes.count < 12 {   // still loading
-            try? await Task.sleep(for: .milliseconds(1300))
+        try? await Task.sleep(for: .milliseconds(page ? 350 : 200))
+        guard AXIsProcessTrusted() else { return AgentToolResult(text: note) }
+        let started = Date()
+        var screen = "", count = -1, steady = 0
+        while Date().timeIntervalSince(started) < 2.5 {
+            guard let front = NSWorkspace.shared.frontmostApplication else { break }
             screen = reader.read(front, maxLines: 160, maxCharacters: 7_000)
+            let now = reader.nodes.count
+            steady = now == count ? steady + 1 : 0
+            count = now
+            if now >= (page ? 12 : 4), steady >= 1 { break }
+            try? await Task.sleep(for: .milliseconds(150))
         }
         return AgentToolResult(text: note + "\n\nScreen now:\n" + screen)
+    }
+
+    /// What the pill says is being opened: "X", "YouTube", "Wi-Fi settings", "Report.pdf", not an address.
+    static func displayName(_ target: String, app: String? = nil) -> String {
+        let trimmed = target.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("x-apple.systempreferences") { return "Settings" }
+        if trimmed.hasPrefix("/") || trimmed.hasPrefix("~") { return (trimmed as NSString).lastPathComponent }
+        guard let url = webAddress(trimmed), var host = url.host?.lowercased() else { return trimmed }
+        if host.hasPrefix("www.") { host.removeFirst(4) }
+        let known = ["x.com": "X", "twitter.com": "X", "youtube.com": "YouTube", "github.com": "GitHub", "linkedin.com": "LinkedIn",
+                     "gmail.com": "Gmail", "mail.google.com": "Gmail", "docs.google.com": "Google Docs", "chatgpt.com": "ChatGPT",
+                     "reddit.com": "Reddit", "instagram.com": "Instagram", "facebook.com": "Facebook", "amazon.com": "Amazon",
+                     "netflix.com": "Netflix", "spotify.com": "Spotify", "open.spotify.com": "Spotify", "wikipedia.org": "Wikipedia",
+                     "en.wikipedia.org": "Wikipedia", "google.com": "Google", "news.ycombinator.com": "Hacker News", "claude.ai": "Claude"]
+        if let name = known[host] { return name }
+        let parts = host.split(separator: ".")
+        let name = parts.count >= 2 ? String(parts[parts.count - 2]) : host
+        return name.prefix(1).uppercased() + name.dropFirst()
     }
 
     static func webAddress(_ text: String) -> URL? {

@@ -69,6 +69,23 @@ func check(_ condition: @autoclosure () -> Bool, _ message: String, line: Int = 
         check(AgentInput.chord("+")?.0 == 24 && AgentInput.chord("cmd+=")?.0 == 24, "plus and cmd+=")
         check(AgentToolbox.webAddress("x-apple.systempreferences:com.apple.wifi-settings-extension") != nil, "a Settings page")
 
+        // Speaking: a confirmation of something on screen stays quiet; answers and problems are said.
+        check(AgentSession.isJustConfirmation("Done."), "done is quiet")
+        check(AgentSession.isJustConfirmation("Opened YouTube."), "opened is quiet")
+        check(AgentSession.isJustConfirmation("Added the December 1 row."), "added is quiet")
+        check(!AgentSession.isJustConfirmation("Up 18% from October, best month yet."), "an answer is said")
+        check(!AgentSession.isJustConfirmation("Opened it, but it needs you to sign in."), "a problem is said")
+        check(!AgentSession.isJustConfirmation("Done. Want me to send it?"), "a question is said")
+        // Murmur's own voice, heard back through the speakers, is taken off what you said.
+        check(AgentSession.withoutEcho("up eighteen percent best month yet open the second one", of: "Up eighteen percent, best month yet.") == "open the second one", "echo removed")
+        check(AgentSession.withoutEcho("open the second one", of: "Up eighteen percent, best month yet.") == "open the second one", "no echo, kept")
+        check(AgentSession.withoutEcho("open youtube", of: "") == "open youtube", "nothing said, kept")
+        // The pill names what it opens, not an address.
+        check(AgentToolbox.displayName("https://www.x.com/home") == "X", "x.com is X")
+        check(AgentToolbox.displayName("youtube.com") == "YouTube", "youtube")
+        check(AgentToolbox.displayName("https://www.nytimes.com/section/tech") == "Nytimes", "a site's name")
+        check(AgentToolbox.displayName("Spotify") == "Spotify", "an app")
+
         // A system call that never returns is left behind instead of freezing Murmur.
         let waited = Date()
         let stuck = await AgentToolbox.answer(within: 0.2) { Thread.sleep(forTimeInterval: 5); return 0 }

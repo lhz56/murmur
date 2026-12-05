@@ -15,7 +15,7 @@ struct MainView: View {
             Hairline(vertical: true)
             switch model.section {
             case .home:
-                HomeView(model: model, assistant: model.assistant, meetings: model.meetings)
+                HomeView(model: model, assistant: model.assistant, meetings: model.meetings, commands: model.commands)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             case .transcripts:
                 listColumn(visible).frame(width: 312)
@@ -332,8 +332,7 @@ struct RecordingDock: View {
     private var hints: some View {
         VStack(alignment: .leading, spacing: 7) {
             hintRow(model.preferences.fnBehavior == .hold && dictationKeys.count == 1 ? "Hold to dictate" : "Dictate", keys: dictationKeys)
-            hintRow("Ask", keys: ["Space", "↑"])
-            hintRow("Do", keys: ["Space", "↓"])
+            hintRow("Ask & do", keys: ["Space", "↓"])
         }.padding(.horizontal, 10).padding(.vertical, 4)
     }
 

@@ -785,17 +785,6 @@ struct VoiceSettings: View {
 }
 
 /// Settings → Ask: who answers, which model, and the voice.
-/// Talk while you work, on or off.
-private struct AgentToggle: View {
-    @ObservedObject var agent: AgentSession
-    var body: some View {
-        Toggle(isOn: $agent.enabled) {
-            Text("Talk while you work")
-            Text("Space + ↓ opens a session: your plan does the work on your Mac (opens apps, reads the screen, clicks, types, works in Numbers, Mail and Notes), answers appear as cards, and you keep talking until you press End. Anything that sends, buys or deletes waits for your OK. Off: one question at a time, as before.")
-        }
-    }
-}
-
 struct AssistantSettings: View {
     @ObservedObject var center: AssistantCenter
     var agent: AgentSession?
@@ -814,10 +803,9 @@ struct AssistantSettings: View {
     @ViewBuilder private var sections: some View {
         Section {
             Toggle(isOn: $center.enabled) {
-                Text("Ask about your screen")
-                Text("Hold Space + ↓ and talk: ask about your screen, or tell it what to do (“open Slack, go to general and type I’m in”). Things it can do itself happen instantly; questions go to your ChatGPT or Claude plan.")
+                Text("Ask & do")
+                Text("Hold Space + ↓ and talk: ask about your screen, or tell it what to do (“open Slack, go to general and type I’m in”). Simple things happen instantly; the rest goes to your ChatGPT or Claude plan, which works on your Mac and answers out loud. Keep talking to follow up. Anything that sends, buys or deletes waits for your OK.")
             }
-            if let agent { AgentToggle(agent: agent).disabled(!center.enabled) }
         } footer: {
             Text("When you ask, that one screenshot and your words go to \(center.provider == .chatgpt ? "OpenAI" : "Anthropic") through your own \(center.provider.rawValue) plan. Your voice is turned into words on this Mac, and nothing is sent at any other time.")
                 .font(.system(size: 11)).foregroundStyle(Palette.muted).fixedSize(horizontal: false, vertical: true)

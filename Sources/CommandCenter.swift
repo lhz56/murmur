@@ -407,6 +407,8 @@ final class CommandCenter: ObservableObject {
               !best.action.needsConfirmation else { return nil }
         switch best.action {
         case .openApp, .media, .volume, .timer, .play: return best
+        // A website or folder by name ("open youtube"), not a search, which is also a web address.
+        case .openURL, .openPath, .inBrowser: return best.title.hasPrefix("Open ") && !best.title.contains("“") ? best : nil
         default: return nil
         }
     }
@@ -507,10 +509,10 @@ final class CommandCenter: ObservableObject {
         return title
     }
 
-    private func record(text: String, title: String, ok: Bool) {
+    func record(text: String, title: String, ok: Bool) {
         history.removeAll { $0.text.lowercased() == text.lowercased() }
         history.insert(Record(text: text, title: title, ok: ok), at: 0)
-        if history.count > 40 { history.removeLast(history.count - 40) }
+        if history.count > 300 { history.removeLast(history.count - 300) }
         defaults.set(try? JSONEncoder().encode(history), forKey: "commandHistory")
     }
 

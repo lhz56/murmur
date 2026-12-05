@@ -5,6 +5,9 @@ struct HomeView: View {
     @ObservedObject var model: AppModel
     @ObservedObject var assistant: AssistantCenter
     @ObservedObject var meetings: MeetingCenter
+    @ObservedObject var commands: CommandCenter
+    /// Recent shows one kind at a time: what you dictated, or what you asked Murmur.
+    @State private var showAsked = false
     @State private var stats = LibraryStats([], typingSpeed: 40)
 
     private var talkKeys: [String] {
@@ -20,20 +23,19 @@ struct HomeView: View {
             VStack(alignment: .leading, spacing: 30) {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(Self.greeting()).font(.system(size: 30, weight: .semibold)).tracking(-0.4)
-                    Text("Talk to type, ask about your screen, or tell your Mac what to do.")
+                    Text("Talk to type, or ask your Mac anything and have it do the work.")
                         .font(.system(size: 14)).foregroundStyle(Palette.muted)
                 }
                 HStack(alignment: .top, spacing: 14) {
                     KeyCard(title: "Talk", line: "\(talkHow) and speak. Your words appear wherever you’re typing.",
                             keys: talkKeys, symbol: "waveform", tint: Color(hex: 0x3B82F6), action: "Try it") { model.toggleRecording() }
-                    KeyCard(title: "Ask", line: assistant.enabled ? "Hold and ask about anything on your screen. It answers out loud and points."
-                                                                  : "Turned off. Switch it on in Settings → Ask.",
-                            keys: ["Space", "↑"], symbol: "eye", tint: Color(hex: 0x8B5CF6), action: assistant.enabled ? "Try it" : "Turn on",
+                    KeyCard(title: "Ask & do", line: assistant.enabled
+                                ? "Hold and say it: a question about your screen, or a job for your Mac. Tap to type instead."
+                                : "Turned off. Switch it on in Settings → Ask & Do.",
+                            keys: ["Space", "↓"], symbol: "sparkles", tint: Color(hex: 0x8B5CF6), action: assistant.enabled ? "Try it" : "Turn on",
                             featured: true) {
                         if assistant.enabled { model.askNow?() } else { model.settingsPane = .assistant; model.showSettings = true }
                     }
-                    KeyCard(title: "Do", line: "Open apps, play music, set timers, control your Mac. Type or hold and say it.",
-                            keys: ["Space", "↓"], symbol: "command", tint: Color(hex: 0x10B981), action: "Open") { model.openCommands?() }
                 }
                 if meetings.liveID != nil {
                     Button { model.section = .meetings; meetings.selectedID = meetings.liveID } label: {
@@ -64,30 +66,42 @@ struct HomeView: View {
 
     private enum Item: Identifiable {
         case ask(AssistantCenter.Ask)
+        case request(CommandCenter.Record)
         case dictation(Transcript)
-        var id: UUID { switch self { case .ask(let ask): return ask.id; case .dictation(let entry): return entry.id } }
-        var date: Date { switch self { case .ask(let ask): return ask.date; case .dictation(let entry): return entry.createdAt } }
+        var id: UUID {
+            switch self { case .ask(let ask): return ask.id; case .request(let record): return record.id; case .dictation(let entry): return entry.id }
+        }
+        var date: Date {
+            switch self { case .ask(let ask): return ask.date; case .request(let record): return record.date; case .dictation(let entry): return entry.createdAt }
+        }
     }
 
     private var items: [Item] {
-        let asks = assistant.recent.prefix(6).map(Item.ask)
-        let dictations = model.transcripts.lazy.filter { $0.deletedAt == nil && $0.status == .complete && !$0.text.isEmpty }
-            .prefix(6).map(Item.dictation)
-        return (asks + dictations).sorted { $0.date > $1.date }.prefix(8).map { $0 }
+        if showAsked {
+            let asked = assistant.recent.prefix(8).map(Item.ask) + commands.history.prefix(8).map(Item.request)
+            return asked.sorted { $0.date > $1.date }.prefix(8).map { $0 }
+        }
+        return model.transcripts.lazy.filter { $0.deletedAt == nil && $0.status == .complete && !$0.text.isEmpty }
+            .prefix(8).map(Item.dictation)
     }
 
     @ViewBuilder private var recent: some View {
         let items = items
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Recent").font(.system(size: 13, weight: .semibold))
+                Picker("", selection: $showAsked) {
+                    Text("Dictations").tag(false)
+                    Text("Asked").tag(true)
+                }.pickerStyle(.segmented).labelsHidden().fixedSize()
                 Spacer()
-                if !model.transcripts.isEmpty {
+                if showAsked {
+                    Button("All requests") { model.section = .commands }.buttonStyle(QuietButtonStyle())
+                } else if !model.transcripts.isEmpty {
                     Button("All dictations") { model.section = .transcripts; model.filter = .all }.buttonStyle(QuietButtonStyle())
                 }
             }
             if items.isEmpty {
-                Text("Nothing yet. Your dictations and questions show up here.")
+                Text(showAsked ? "Nothing yet. What you ask Murmur with Space + ↓ shows up here." : "Nothing yet. What you dictate shows up here.")
                     .font(.system(size: 13)).foregroundStyle(Palette.muted)
                     .frame(maxWidth: .infinity, minHeight: 90)
                     .background(Palette.wash.opacity(0.6), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -110,6 +124,10 @@ struct HomeView: View {
             RecentRow(symbol: "eye", tint: Color(hex: 0x8B5CF6), title: ask.question, detail: ask.answer,
                       meta: ask.date.formatted(.relative(presentation: .named))) { model.copy(ask.answer) }
                 .help("Click to copy the answer")
+        case .request(let record):
+            RecentRow(symbol: record.ok ? "sparkles" : "exclamationmark.circle", tint: record.ok ? Color(hex: 0x8B5CF6) : Palette.star,
+                      title: record.text, detail: record.title,
+                      meta: record.date.formatted(.relative(presentation: .named))) { model.section = .commands }
         case .dictation(let entry):
             RecentRow(symbol: "waveform", tint: Color(hex: 0x3B82F6), title: entry.title, detail: entry.text,
                       meta: [entry.sourceApp.isEmpty ? nil : entry.sourceApp, entry.createdAt.formatted(.relative(presentation: .named))]

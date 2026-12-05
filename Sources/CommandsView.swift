@@ -8,17 +8,18 @@ struct CommandsPage: View {
     @State private var newSteps = ""
     @State private var siteName = ""
     @State private var siteAddress = ""
+    @State private var showAll = false
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 26) {
                 hero
+                if !center.history.isEmpty { recent }
                 examples
                 if !center.timers.isEmpty { timers }
                 custom
                 yourSites
                 settings
-                if !center.history.isEmpty { recent }
             }.frame(maxWidth: 720, alignment: .leading)
                 .padding(.horizontal, 52).padding(.top, 54).padding(.bottom, 40)
                 .frame(maxWidth: .infinity)
@@ -198,18 +199,24 @@ struct CommandsPage: View {
     private var recent: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                heading("Recent")
+                heading("What you asked")
+                Text("Your commands and requests. Dictation lives in Dictations.").font(.system(size: 11.5)).foregroundStyle(Palette.faint)
                 Spacer()
                 Button("Clear") { center.clearHistory() }.buttonStyle(QuietButtonStyle())
             }
-            ForEach(center.history.prefix(10)) { record in
-                HStack(spacing: 10) {
+            ForEach(center.history.prefix(showAll ? 300 : 8)) { record in
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
                     Image(systemName: record.ok ? "checkmark.circle" : "exclamationmark.circle").foregroundStyle(record.ok ? Palette.green : Palette.star)
-                    Text(record.text).lineLimit(1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(record.text).lineLimit(2)
+                        Text(record.title).foregroundStyle(Palette.muted).lineLimit(2)
+                    }
                     Spacer()
-                    Text(record.title).foregroundStyle(Palette.muted).lineLimit(1)
                     Text(record.date.formatted(.relative(presentation: .named))).foregroundStyle(Palette.faint).frame(width: 86, alignment: .trailing)
-                }.font(.system(size: 12.5)).frame(height: 28)
+                }.font(.system(size: 12.5)).padding(.vertical, 5)
+            }
+            if center.history.count > 8 {
+                Button(showAll ? "Show less" : "Show all \(center.history.count)") { showAll.toggle() }.buttonStyle(QuietButtonStyle())
             }
         }
     }

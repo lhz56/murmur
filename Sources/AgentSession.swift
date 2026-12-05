@@ -57,6 +57,8 @@ final class AgentSession: ObservableObject {
     var hide: (() -> Void)?
     var playSound: ((String) -> Void)?
     var clearPointer: (() -> Void)?
+    /// Each request and how it went, for the Commands history.
+    var record: ((_ said: String, _ outcome: String, _ ok: Bool) -> Void)?
 
     private let defaults: UserDefaults
     private var brain: AgentBrain?
@@ -70,6 +72,23 @@ final class AgentSession: ObservableObject {
     /// Space + ↓ came back up: send what was said.
     private var released = false
     private var subscriptions = Set<AnyCancellable>()
+    /// The agent's latest message in this turn. Spoken only if it's the last one and says
+    /// something the screen doesn't already show; a message before a tool call is a caption.
+    private var pendingSay: String?
+    /// What Murmur said last, so the microphone can tell its voice from yours.
+    private var lastSpoken = ""
+    /// With nothing said, the microphone stays open until this time (and while Murmur talks).
+    private var listenUntil = Date.distantPast
+    private var failedTurn = false
+    /// The last thing it did ("Opening YouTube"), for the history when it says only "Done."
+    private var lastDone = ""
+
+    private func outcome() -> String {
+        if failedTurn { return reply }
+        if let said = pendingSay, !Self.isJustConfirmation(said) { return said }
+        if !lastDone.isEmpty { return lastDone.replacingOccurrences(of: "Opening ", with: "Opened ") }
+        return pendingSay ?? reply
+    }
     private let log = Logger(subsystem: "app.murmur.mac", category: "Agent")
 
     private let makeBrain: (() -> AgentBrain)?
@@ -78,8 +97,10 @@ final class AgentSession: ObservableObject {
         self.assistant = assistant
         self.defaults = defaults
         self.makeBrain = makeBrain
-        enabled = defaults.object(forKey: "agentEnabled") as? Bool ?? true
-        toolbox.activity = { [weak self] text in self?.activity = text; self?.caption = text }
+        // Ask and do are one thing now: the agent answers questions too. (Settings → Ask & Do turns it all off.)
+        enabled = true
+        defaults.removeObject(forKey: "agentEnabled")
+        toolbox.activity = { [weak self] text in self?.activity = text; self?.caption = text; self?.lastDone = text }
         toolbox.updateCard = { [weak self] id, arguments in self?.upsert(id, arguments) }
         toolbox.confirm = { [weak self] question, button, card in
             await self?.askApproval(question, button: button, card: card) ?? false
@@ -174,6 +195,7 @@ final class AgentSession: ObservableObject {
         toolbox.reset()
         currentBrain().newConversation()
         phase = .listening
+        listenUntil = Date().addingTimeInterval(20)
         show?()
         let brain = currentBrain()
         Task { await brain.warm() }
@@ -190,6 +212,7 @@ final class AgentSession: ObservableObject {
         else { made = ClaudeAgent(model: assistant.claudeModel) }
         made.onTool = { [weak self] name, arguments in
             guard let self else { return AgentToolResult(text: "Murmur is closing.", ok: false) }
+            self.pendingSay = nil
             return await self.toolbox.run(name, arguments)
         }
         made.onSay = { [weak self] text in self?.said(text) }
@@ -210,11 +233,7 @@ final class AgentSession: ObservableObject {
     }
 
     private func listenLoop() async {
-        var quietSince = Date()
         while !Task.isCancelled, phase != .off {
-            // Let Murmur finish talking first, so the microphone doesn't hear it.
-            while assistant.isSpeaking, !held, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(120)) }
-            guard !Task.isCancelled, phase != .off else { return }
             do {
                 try await startListening?()
             } catch {
@@ -226,46 +245,67 @@ final class AgentSession: ObservableObject {
             if !working { phase = .listening }
             let opened = Date()
             var lastText = "", changed = opened, loud = Date.distantPast, spoke = false
-            var heardSelf = false
             while !Task.isCancelled, phase != .off {
-                try? await Task.sleep(for: .milliseconds(120))
-                let text = liveTranscript().trimmingCharacters(in: .whitespacesAndNewlines)
-                heard = text
+                try? await Task.sleep(for: .milliseconds(100))
+                // Murmur's own voice, heard through the speakers, isn't you.
+                let raw = liveTranscript().trimmingCharacters(in: .whitespacesAndNewlines)
+                let text = Self.withoutEcho(raw, of: lastSpoken)
+                let words = text.split(separator: " ").count
                 if inputLevel() > 0.5 { loud = Date() }
                 if text != lastText { lastText = text; changed = Date() }
-                if !text.isEmpty { spoke = true }
-                // Murmur started talking while you hadn't: listen again once it's done.
-                if !spoke, !held, assistant.isSpeaking { heardSelf = true; break }
+                // Over its voice it takes two words of yours, so a stray echo doesn't count.
+                if words >= (assistant.isSpeaking ? 2 : 1) { spoke = true }
+                if spoke { heard = text }
+                // You talked over Murmur: it stops to listen.
+                if spoke, assistant.isSpeaking { assistant.stopSpeaking() }
+                if assistant.isSpeaking { listenUntil = max(listenUntil, Date().addingTimeInterval(7)) }
                 if released { break }
                 if held { continue }
                 // Done talking: the words stopped changing and the room went quiet. In a noisy room
-                // (a fan, music) the words alone decide, a little later, instead of waiting out the 45 s.
+                // (a fan, music) the words alone decide, a little later.
                 let still = Date().timeIntervalSince(changed), quiet = Date().timeIntervalSince(loud)
-                if spoke, still > 1.0, quiet > 0.7 || still > 2.0 { break }
+                if spoke, still > 0.9, quiet > 0.6 || still > 1.8 { break }
                 if spoke, Date().timeIntervalSince(opened) > 45 { break }
-                // Nothing said for a while, and nothing going on: close the microphone.
-                if !spoke, !working, approval == nil, Date().timeIntervalSince(opened) > 20 { break }
+                // Nothing said and nothing to wait for: the microphone closes. It stays open while
+                // Murmur works, talks or asks, and for a moment after it answers, for a follow-up.
+                if !spoke, !working, approval == nil, !assistant.isSpeaking, Date() > listenUntil { break }
             }
             let send = spoke || released
             released = false
             if Task.isCancelled || phase == .off { return }
-            if heardSelf || !send {
+            if !send {
                 await cancelListening?()
                 micOpen = false; heard = ""
-                if heardSelf { continue }
-                if !working, approval == nil, Date().timeIntervalSince(quietSince) > 15 {
-                    if phase == .listening { phase = .idle }
-                    scheduleIdleEnd()
-                    return
-                }
-                continue
+                if phase == .listening { phase = .idle }
+                scheduleIdleEnd()
+                return
             }
-            let words = ((try? await finishListening?()) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let spoken = lastSpoken
+            let words = Self.withoutEcho(((try? await finishListening?()) ?? "").trimmingCharacters(in: .whitespacesAndNewlines), of: spoken)
             micOpen = false; heard = ""
-            quietSince = Date()
             guard !words.isEmpty, phase != .off else { continue }
+            lastSpoken = ""
             await dispatch(words)
         }
+    }
+
+    /// What you said, without Murmur's own sentence at the start of it, as the microphone hears
+    /// it through the speakers: the longest opening stretch that is mostly that sentence's words.
+    static func withoutEcho(_ heard: String, of spoken: String) -> String {
+        let said = Set(tokens(spoken))
+        guard !said.isEmpty, !heard.isEmpty else { return heard }
+        let words = heard.split(separator: " ").map(String.init)
+        var cut = 0, matched = 0
+        for (index, word) in words.enumerated() {
+            let token = tokens(word).first ?? ""
+            if said.contains(token) { matched += 1 } else if token.isEmpty { matched += 1 }
+            if said.contains(token), Double(matched) >= 0.6 * Double(index + 1) { cut = index + 1 }
+        }
+        return words.dropFirst(cut).joined(separator: " ")
+    }
+
+    private static func tokens(_ text: String) -> [String] {
+        text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
     }
 
     // MARK: Turns
@@ -290,7 +330,7 @@ final class AgentSession: ObservableObject {
             RequestTrace.log("instant: \(quick.title)")
             let outcome = await commands.runInstant(quick, text: words)
             caption = outcome.text; reply = outcome.text
-            if !outcome.ok { assistant.speak(Self.short(outcome.text)) }
+            if outcome.ok { listenUntil = Date() } else { voice(Self.short(outcome.text)) }
             if phase != .off { phase = micOpen ? .listening : .idle }
             scheduleIdleEnd()
             return
@@ -303,6 +343,7 @@ final class AgentSession: ObservableObject {
         idleTask?.cancel()
         working = true
         activity = "Thinking"; caption = "Thinking"; reply = ""
+        pendingSay = nil; failedTurn = false; lastDone = ""
         if phase != .listening { phase = .working }
         let prompt = Self.prompt(words, screen: toolbox.glance())
         let started = Date()
@@ -314,16 +355,29 @@ final class AgentSession: ObservableObject {
             } catch {
                 guard let self, !Task.isCancelled else { return }
                 RequestTrace.log("agent failed: \(error.localizedDescription)")
+                self.pendingSay = nil
+                self.failedTurn = true
                 self.reply = error.localizedDescription
-                self.assistant.speak(Self.short(error.localizedDescription))
+                self.voice(Self.short(error.localizedDescription))
             }
             guard let self, !Task.isCancelled else { return }
+            // The last thing it said is spoken if it tells you something. "Opened YouTube" isn't:
+            // you're looking at it. Then the microphone closes, unless it's waiting for an answer.
+            let answered = self.pendingSay.map { !Self.isJustConfirmation($0) } ?? false
+            self.record?(words, self.outcome(), !self.failedTurn)
+            if answered, let last = self.pendingSay {
+                self.voice(last)
+                self.listenUntil = Date().addingTimeInterval(8)
+            } else {
+                self.listenUntil = Date()
+            }
+            self.pendingSay = nil
             self.working = false
             self.activity = ""
             self.clearPointer?()
             if self.phase != .off { self.phase = self.micOpen ? .listening : .idle }
-            // Ready for what's next: listen for a follow-up.
-            if self.phase != .off, self.autoListen, self.listenTask == nil { self.listen() }
+            // It answered or asked something: listen for a follow-up.
+            if self.phase != .off, self.autoListen, self.listenTask == nil, answered { self.listen() }
         }
     }
 
@@ -345,7 +399,31 @@ final class AgentSession: ObservableObject {
         let spoken = Self.short(text)
         reply = spoken; caption = spoken
         RequestTrace.log("agent said: \(spoken)")
-        assistant.speak(spoken)
+        pendingSay = spoken
+    }
+
+    private func voice(_ sentence: String) {
+        lastSpoken = sentence
+        RequestTrace.log("spoken: \(sentence)")
+        assistant.speak(sentence)
+    }
+
+    /// "Opened YouTube." "Done." "Added the row.": the screen already says it, so Murmur doesn't.
+    static func isJustConfirmation(_ text: String) -> Bool {
+        let plain = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if plain.isEmpty { return true }
+        guard !plain.contains("?") else { return false }
+        let lower = plain.lowercased()
+        let words = lower.split { !$0.isLetter && !$0.isNumber && $0 != "'" && $0 != "’" }
+        guard words.count <= 12, let first = words.first.map(String.init) else { return false }
+        let warnings: Set<String> = ["but", "not", "no", "cannot", "failed", "couldn't", "couldn’t", "can't", "can’t", "didn't",
+                                     "didn’t", "wasn't", "wasn’t", "isn't", "isn’t", "won't", "won’t", "however", "only"]
+        if words.contains(where: { warnings.contains(String($0)) }) { return false }
+        let openers = ["done", "opened", "opening", "added", "clicked", "typed", "pressed", "scrolled", "switched", "closed",
+                       "moved", "created", "saved", "set", "turned", "started", "played", "playing", "paused", "searched",
+                       "showing", "here", "there", "ok", "okay", "all", "got", "it's", "it’s", "now", "filled", "pasted",
+                       "selected", "copied", "renamed", "replaced", "updated", "changed", "put", "went", "on"]
+        return openers.contains(first)
     }
 
     /// One or two sentences: the rest belongs on a card.

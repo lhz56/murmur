@@ -8,7 +8,7 @@ import OSLog
 enum LibraryFilter: String, CaseIterable { case all = "All transcripts", favorites = "Favorites", trash = "Trash" }
 /// The pages of Settings.
 enum SettingsPane: String, CaseIterable, Identifiable {
-    case general = "General", dictation = "Dictation", words = "Words", assistant = "Ask"
+    case general = "General", dictation = "Dictation", words = "Words", assistant = "Ask & Do"
     var id: Self { self }
     var symbol: String {
         switch self {
@@ -1282,6 +1282,7 @@ extension AppModel {
         session.liveTranscript = { [weak self] in self?.speech.liveText ?? "" }
         session.inputLevel = { [weak self] in self?.speech.level ?? 0 }
         session.playSound = { [weak self] name in self?.playSound(name) }
+        session.record = { [weak self] said, outcome, ok in self?.commands.record(text: said, title: outcome, ok: ok) }
         let toolbox = session.toolbox
         toolbox.commands = commands
         // Types where the text cursor is now (the agent moves it), borrowing the clipboard.

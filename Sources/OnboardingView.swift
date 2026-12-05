@@ -292,9 +292,7 @@ struct OnboardingView: View {
             VStack(spacing: 0) {
                 shortcutRow(holds ? "Dictate (hold)" : "Dictate (tap)", [preferences.dictationKey.keyCap])
                 Hairline()
-                shortcutRow("Ask about your screen", ["Space", "↑"])
-                Hairline()
-                shortcutRow("Commands", ["Space", "↓"])
+                shortcutRow("Ask & do (hold to talk, tap to type)", ["Space", "↓"])
                 Hairline()
                 shortcutRow("Hands-free start / finish", ["⌃", "⌥", "Space"])
                 Hairline()
