@@ -1285,6 +1285,8 @@ extension AppModel {
         session.record = { [weak self] said, outcome, ok in self?.commands.record(text: said, title: outcome, ok: ok) }
         let toolbox = session.toolbox
         toolbox.commands = commands
+        // The agent waits for you to let go of the mouse and keyboard before it uses them.
+        toolbox.waitForHands = { timeout in await HandsWatch.shared.waitUntilIdle(timeout: timeout) }
         // Types where the text cursor is now (the agent moves it), borrowing the clipboard.
         toolbox.typeText = { [weak self] words in
             guard let self else { return "Murmur is closing." }

@@ -115,6 +115,30 @@ import AppKit
                        .init(title: "Mark it Sent", detail: "", state: "")]
         agent.seed(phase: .working, reply: "On it.", activity: "Working in Numbers", cards: [november, sent, desk2], working: true)
         session("agent-progress")
+        agent.seed(phase: .idle, reply: "Scrolled down", mark: "arrow.down")
+        session("agent-quick")
+        agent.seed(phase: .listening, reply: "Say a number", mark: "number")
+        // Numbered badges over a sample window's controls.
+        let controls: [(String, CGRect)] = [("Back", CGRect(x: 40, y: 64, width: 28, height: 24)), ("Forward", CGRect(x: 74, y: 64, width: 28, height: 24)),
+            ("Address", CGRect(x: 180, y: 62, width: 560, height: 28)), ("Share", CGRect(x: 1080, y: 64, width: 28, height: 24)),
+            ("Sign in", CGRect(x: 1020, y: 120, width: 90, height: 32)), ("Search", CGRect(x: 360, y: 220, width: 420, height: 40)),
+            ("Go", CGRect(x: 792, y: 220, width: 70, height: 40)), ("Flights", CGRect(x: 360, y: 290, width: 110, height: 34)),
+            ("Hotels", CGRect(x: 484, y: 290, width: 110, height: 34)), ("Ferries", CGRect(x: 608, y: 290, width: 110, height: 34))]
+        let frame = CGRect(x: 0, y: 0, width: 1240, height: 470)
+        let badges = NumberBadges()
+        let list = controls.enumerated().map { NumberBadges.Badge(number: $0.offset + 1, rect: CGRect(x: $0.element.1.minX, y: frame.height - $0.element.1.maxY, width: $0.element.1.width, height: $0.element.1.height)) }
+        badges.showForPreview(list)
+        shoot("agent-numbers", ZStack(alignment: .topLeading) {
+            Color(white: 0.96)
+            Rectangle().fill(Color(white: 0.9)).frame(height: 100)
+            ForEach(controls, id: \.0) { control in
+                RoundedRectangle(cornerRadius: 7).fill(control.0 == "Address" || control.0 == "Search" ? Color.white : Color(white: 0.82))
+                    .overlay(Text(control.0).font(.system(size: 12)).foregroundStyle(.black.opacity(0.7)))
+                    .frame(width: control.1.width, height: control.1.height).offset(x: control.1.minX, y: control.1.minY)
+            }
+            NumberBadgesScreen(model: badges, frame: frame)
+            AgentPill(session: agent, speech: model.speech).frame(maxWidth: .infinity).padding(.top, 2)
+        }, size: CGSize(width: 1240, height: 470))
         model.speech.liveText = "where do I turn on automatic signing"
         asks.seed(phase: .listening)
         bubble("ask-listening")

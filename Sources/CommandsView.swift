@@ -54,6 +54,8 @@ struct CommandsPage: View {
                 ("play.circle", "Music & video", ["Play Not Like Us", "Play lofi on YouTube", "Next song", "Volume 30"]),
                 ("magnifyingglass", "Search & ask", ["Search Amazon for desk lamps", "Ask ChatGPT for a pitch", "Translate thank you to Burmese", "Directions to JFK"]),
                 ("bolt", "Do things", ["Timer 25 minutes", "Take meeting notes", "New doc", "Run Focus Mode", "Lock screen"]),
+                ("arrow.up.arrow.down", "Scroll & browse", ["Scroll down", "A little more", "Next tab", "Go back", "Zoom in"]),
+                ("cursorarrow.click", "Point & click", ["Click Search", "Show numbers", "Click 4", "Find ferry tickets"]),
             ]
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
                 ForEach(groups, id: \.1) { group in

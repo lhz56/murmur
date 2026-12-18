@@ -59,7 +59,8 @@ enum AgentInstructions {
     period against another, add up every row in each.
     - Trust a tool that says it worked. Check again only when a result looks wrong, or after clicking or typing \
     something that matters.
-    - To open an app, a website or a file, use open, not a script.
+    - To open an app, a website or a file, use open, not a script. To move down a page or a feed, use scroll (it \
+    returns the new screen), never arrow keys.
     - murmur runs Murmur's built-in commands: music, volume, timers, reminders, notes, dark mode, Shortcuts.
     - Show results with card: big numbers as stats, a trend as bars, several things as a list, a message as a draft, \
     a job with several parts as progress. Update the same card id as things change, and set done when finished. \

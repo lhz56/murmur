@@ -607,6 +607,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         session.clearPointer = { [weak self] in self?.pointer.clear() }
         session.toolbox.pointAt = { [weak self] point, label in self?.pointer.point(at: point, label) }
         session.toolbox.pressed = { [weak self] point in self?.pointer.press(at: point, ok: true) }
+        session.quick.pointAt = { [weak self] point, label in self?.pointer.point(at: point, label) }
+        session.quick.pressed = { [weak self] point in self?.pointer.press(at: point, ok: true) }
         session.$working.sink { [weak self] working in self?.pointer.busy = working }.store(in: &subscriptions)
         // Cards come and go: the windows follow their content, so nothing else on screen is blocked.
         session.objectWillChange.sink { [weak self] in

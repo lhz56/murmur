@@ -47,7 +47,15 @@ struct AgentPill: View {
     }
 
     @ViewBuilder private var glyph: some View {
-        if session.micOpen, !session.heard.isEmpty || !session.working {
+        if let mark = session.mark, !session.working, session.heard.isEmpty, session.approval == nil, !session.reply.isEmpty {
+            // Done on the spot: what it did, as a symbol that lands with a little bounce.
+            ZStack {
+                Circle().fill(Color(hex: 0x3D8BFF)).frame(width: 18, height: 18)
+                Image(systemName: mark).font(.system(size: 9.5, weight: .bold)).foregroundStyle(.white)
+            }
+            .symbolEffect(.bounce, value: session.reply)
+            .transition(.scale(scale: 0.5).combined(with: .opacity))
+        } else if session.micOpen, !session.heard.isEmpty || !session.working {
             Waveform(level: speech.level, quiet: session.heard.isEmpty)
         } else if session.working {
             Spinner(size: 13)

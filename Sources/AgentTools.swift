@@ -137,6 +137,11 @@ enum AgentToolSpec {
             """, schema: object(["question": string, "button": string, "card": string], ["question"])),
         Tool(name: "wait", description: "Wait up to 5 seconds, for a page or app to finish loading.",
              schema: object(["seconds": number], ["seconds"])),
+        Tool(name: "scroll", description: """
+            Scroll the front window smoothly, like a trackpad: direction up or down, amount bit, normal, page or lot (or \
+            top / bottom to jump to an end). Set element to scroll inside that part (a list or sidebar from the last look). \
+            Returns what's on screen afterwards, so you don't need to look again.
+            """, schema: object(["direction": string, "amount": string, "element": integer], ["direction"])),
     ]
 }
 
@@ -280,6 +285,202 @@ final class ScreenReader {
     }
 }
 
+// MARK: Pressing without the pointer
+
+/// Clicks that don't need the mouse: press a button or focus a text field through
+/// Accessibility, so your pointer stays where you left it.
+@MainActor
+enum AXHands {
+    enum Plan: Equatable { case press, focus, none }
+
+    nonisolated static let pressRoles: Set<String> = ["AXButton", "AXCheckBox", "AXRadioButton", "AXLink", "AXMenuItem", "AXMenuButton",
+                                          "AXPopUpButton", "AXTab", "AXDisclosureTriangle", "AXSwitch", "AXToggle",
+                                          "AXMenuBarItem"]
+    nonisolated static let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"]
+
+    /// What a single left click on this element means, done through Accessibility instead.
+    /// `exact`: this is the very element that was asked for (or is under the spot), so any
+    /// element that says it can be pressed is pressed, as before. A parent must be a real control.
+    nonisolated static func plan(role: String, subrole: String = "", actions: [String], focusSettable: Bool, exact: Bool = false) -> Plan {
+        if textRoles.contains(role) || subrole == "AXSearchField" { return focusSettable ? .focus : .none }
+        guard actions.contains(kAXPressAction as String) else { return .none }
+        return exact || pressRoles.contains(role) ? .press : .none
+    }
+
+    struct Target {
+        let element: AXUIElement
+        let pid: pid_t
+        let plan: Plan
+        /// The best name for what gets clicked.
+        let label: String
+        /// Every name seen from the spot up to the target: a "Send" text inside a plain
+        /// container still counts when deciding whether to ask first.
+        let labels: [String]
+    }
+
+    /// The element itself or one of its nearest parents that can be pressed or focused.
+    /// Nil when none can, or when it belongs to Murmur.
+    static func actionable(from start: AXUIElement, levels: Int = 4) -> Target? {
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(start, &pid) == .success, pid != ProcessInfo.processInfo.processIdentifier else { return nil }
+        var element: AXUIElement? = start
+        var labels: [String] = []
+        for level in 0...levels {
+            guard let current = element else { break }
+            let role = ScreenReader.string(current, kAXRoleAttribute) ?? ""
+            if role == "AXWindow" || role == "AXApplication" { break }
+            let name = label(current)
+            if !name.isEmpty { labels.append(name) }
+            let subrole = ScreenReader.string(current, kAXSubroleAttribute) ?? ""
+            var settable: DarwinBoolean = false
+            AXUIElementIsAttributeSettable(current, kAXFocusedAttribute as CFString, &settable)
+            let plan = plan(role: role, subrole: subrole, actions: ScreenReader.actions(current), focusSettable: settable.boolValue,
+                            exact: level == 0)
+            if plan != .none {
+                return Target(element: current, pid: pid, plan: plan, label: name.isEmpty ? (labels.first ?? "") : name, labels: labels)
+            }
+            // Past the window or the app itself is not "the thing you clicked".
+            element = ScreenReader.element(current, kAXParentAttribute)
+        }
+        return nil
+    }
+
+    /// What's under a spot (Accessibility coordinates), read through Accessibility.
+    static func element(at point: CGPoint) -> AXUIElement? {
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, 1)
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success else { return nil }
+        return hit
+    }
+
+    /// Every name from the spot up through its nearest parents, for the risk check.
+    static func labels(around start: AXUIElement, levels: Int = 4) -> [String] {
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(start, &pid) == .success, pid != ProcessInfo.processInfo.processIdentifier else { return [] }
+        var element: AXUIElement? = start
+        var names: [String] = []
+        for _ in 0...levels {
+            guard let current = element else { break }
+            let role = ScreenReader.string(current, kAXRoleAttribute) ?? ""
+            if role == "AXWindow" || role == "AXApplication" { break }
+            let name = label(current)
+            if !name.isEmpty { names.append(name) }
+            element = ScreenReader.element(current, kAXParentAttribute)
+        }
+        return names
+    }
+
+    static func label(_ element: AXUIElement) -> String {
+        for attribute in [kAXTitleAttribute, kAXDescriptionAttribute] {
+            if let text = ScreenReader.string(element, attribute)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty { return text }
+        }
+        let role = ScreenReader.string(element, kAXRoleAttribute) ?? ""
+        if role == "AXStaticText", let text = ScreenReader.string(element, kAXValueAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            return String(text.prefix(140))
+        }
+        return ScreenReader.string(element, kAXPlaceholderValueAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    /// Presses or focuses the target. True when the app says it worked.
+    static func perform(_ target: Target) -> Bool {
+        switch target.plan {
+        case .press:
+            return AXUIElementPerformAction(target.element, kAXPressAction as CFString) == .success
+        case .focus:
+            // Typing goes to the app in front, so the field's app comes forward; the pointer doesn't move.
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier != target.pid {
+                NSRunningApplication(processIdentifier: target.pid)?.activate()
+            }
+            guard AXUIElementSetAttributeValue(target.element, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success else { return false }
+            let app = AXUIElementCreateApplication(target.pid)
+            guard let focused = ScreenReader.element(app, kAXFocusedUIElementAttribute) else { return false }
+            return CFEqual(focused, target.element)
+        case .none:
+            return false
+        }
+    }
+}
+
+// MARK: Your hands win
+
+/// Notices when you use the mouse or keyboard, so the agent doesn't grab the pointer or
+/// send keys while you're in the middle of something. Listen-only: it never changes or
+/// blocks an event. Events Murmur posts itself carry a marker and don't count.
+@MainActor
+final class HandsWatch {
+    static let shared = HandsWatch()
+    /// On every event the agent posts ("MRAG").
+    nonisolated static let marker: Int64 = 0x4D524147
+
+    /// When you last used the mouse or keyboard (system uptime, seconds).
+    private(set) var lastInput: TimeInterval = 0
+    private var tap: CFMachPort?
+    private var failed = false
+
+    /// Whether an event is you. Pure, for tests.
+    /// Murmur's own shortcuts don't count: Space + ↓ (talking to the agent) and Esc (which stops it anyway).
+    /// Modifier keys alone don't count either: Control is the dictation key.
+    nonisolated static func isYou(_ type: CGEventType, keyCode: Int64, userData: Int64) -> Bool {
+        guard userData == 0 else { return false }
+        switch type {
+        case .keyDown: return ![49, 125, 53].contains(keyCode)
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown, .mouseMoved, .leftMouseDragged, .rightMouseDragged,
+             .otherMouseDragged, .scrollWheel: return true
+        default: return false
+        }
+    }
+
+    /// Whether you're idle enough for the agent to act: nothing for `quiet` seconds.
+    nonisolated static func isIdle(lastInput: TimeInterval, now: TimeInterval, quiet: TimeInterval) -> Bool {
+        lastInput <= 0 || now - lastInput >= quiet
+    }
+
+    /// Starts listening. False when macOS won't allow it (the agent then acts as before).
+    @discardableResult
+    func start() -> Bool {
+        if tap != nil { return true }
+        if failed { return false }
+        let types: [CGEventType] = [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .mouseMoved,
+                                    .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .scrollWheel]
+        let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
+        let callback: CGEventTapCallBack = { _, type, event, _ in
+            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                DispatchQueue.main.async { MainActor.assumeIsolated { HandsWatch.shared.reenable() } }
+            } else if HandsWatch.isYou(type, keyCode: event.getIntegerValueField(.keyboardEventKeycode),
+                                       userData: event.getIntegerValueField(.eventSourceUserData)) {
+                let now = ProcessInfo.processInfo.systemUptime
+                if Thread.isMainThread { MainActor.assumeIsolated { HandsWatch.shared.lastInput = now } }
+                else { DispatchQueue.main.async { MainActor.assumeIsolated { HandsWatch.shared.lastInput = now } } }
+            }
+            return Unmanaged.passUnretained(event)
+        }
+        guard let created = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .tailAppendEventTap, options: .listenOnly,
+                                              eventsOfInterest: mask, callback: callback, userInfo: nil) else {
+            failed = true
+            return false
+        }
+        tap = created
+        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, created, 0), .commonModes)
+        CGEvent.tapEnable(tap: created, enable: true)
+        return true
+    }
+
+    private func reenable() { if let tap { CGEvent.tapEnable(tap: tap, enable: true) } }
+
+    /// Waits until you've let go of the mouse and keyboard for `quiet` seconds, at most `timeout`.
+    /// True when it's clear to act.
+    func waitUntilIdle(quiet: TimeInterval = 0.6, timeout: TimeInterval = 4) async -> Bool {
+        guard start() else { return true }
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        while !Self.isIdle(lastInput: lastInput, now: ProcessInfo.processInfo.systemUptime, quiet: quiet) {
+            if ProcessInfo.processInfo.systemUptime >= deadline || Task.isCancelled { return false }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        return true
+    }
+}
+
 // MARK: Hands
 
 /// Mouse and keyboard, for when there's no better way.
@@ -290,6 +491,7 @@ enum AgentInput {
         let yours = CGEvent(source: nil)?.location
         defer { if let yours { CGWarpMouseCursorPosition(yours); CGAssociateMouseAndMouseCursorPosition(1) } }
         let source = CGEventSource(stateID: .hidSystemState)
+        source?.userData = HandsWatch.marker
         CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)?.post(tap: .cghidEventTap)
         for count in 1...(double ? 2 : 1) {
             let down = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left)
@@ -346,6 +548,7 @@ enum AgentInput {
         if escape { escapeShortcut?(false) }
         defer { if escape { DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { escapeShortcut?(true) } } }
         let source = CGEventSource(stateID: .hidSystemState)
+        source?.userData = HandsWatch.marker
         let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true)
         let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false)
         down?.flags = flags; up?.flags = flags
@@ -420,6 +623,8 @@ final class AgentToolbox {
     var updateCard: (_ id: String, _ arguments: [String: Any]) -> Void = { _, _ in }
     /// Types into the focused field; returns the problem, if any.
     var typeText: ((String) async -> String?)?
+    /// Waits up to this many seconds for you to stop using the mouse and keyboard. True when clear.
+    var waitForHands: (_ timeout: TimeInterval) async -> Bool = { _ in true }
     weak var commands: CommandCenter?
     var captureScreen: () async -> ScreenShot? = {
         guard ScreenGrab.allowed else { return nil }
@@ -469,6 +674,7 @@ final class AgentToolbox {
         case "murmur": result = await command(arguments["command"] as? String ?? "")
         case "card": result = card(arguments)
         case "ask_user": result = await ask(arguments)
+        case "scroll": result = await scroll(arguments)
         case "wait":
             let seconds = min(5, max(0.2, (arguments["seconds"] as? NSNumber)?.doubleValue ?? 1))
             try? await Task.sleep(for: .seconds(seconds))
@@ -640,8 +846,13 @@ final class AgentToolbox {
             spot = ScreenClick.global(ScreenPoint.map(x: x, y: y, imageSize: shot.pixelSize, screenFrame: shot.screenFrame))
         }
         guard let spot else { return AgentToolResult(text: "Say which element to click.", ok: false) }
-        let name = [label, node?.label ?? ""].first { !$0.isEmpty } ?? "that"
-        if ScreenClick.isRisky(label) || ScreenClick.isRisky(node?.label ?? "") {
+        // What's really there, read before Murmur's own pointer covers the spot: a click by
+        // position is checked against the control under it, not only the label the model gave.
+        let hit = node.map(\.element) ?? AXHands.element(at: spot)
+        let target = hit.flatMap { AXHands.actionable(from: $0) }
+        let seen = target?.labels ?? hit.map { AXHands.labels(around: $0) } ?? []
+        let name = [label, node?.label ?? "", target?.label ?? ""].first { !$0.isEmpty } ?? "that"
+        if ([label, node?.label ?? ""] + seen).contains(where: ScreenClick.isRisky) {
             guard await approve("Click “\(name)”?", button: "Click") else {
                 return AgentToolResult(text: "The user said not to click “\(name)”.", ok: false)
             }
@@ -650,16 +861,59 @@ final class AgentToolbox {
         let appKitSpot = ScreenClick.global(spot)
         pointAt?(appKitSpot, name)
         try? await Task.sleep(for: .milliseconds(380))
-        if let node, !double, ScreenReader.actions(node.element).contains(kAXPressAction as String),
-           AXUIElementPerformAction(node.element, kAXPressAction as CFString) == .success {
+        // Through Accessibility first: your pointer stays where it is.
+        if let target, !double, AXHands.perform(target) {
             pressed?(appKitSpot)
-            return AgentToolResult(text: "Pressed “\(name)”.")
+            return AgentToolResult(text: target.plan == .focus ? "Clicked into “\(name)”; it has the text cursor." : "Pressed “\(name)”.")
         }
+        // A real click moves your pointer for a moment: not while you're using it.
+        guard await handsFree() else { return Self.busyHands("click “\(name)”") }
         if let node { NSRunningApplication(processIdentifier: node.pid)?.activate() }
         pressed?(appKitSpot)
         AgentInput.click(at: spot, double: double)
         try? await Task.sleep(for: .milliseconds(120))
         return AgentToolResult(text: "Clicked “\(name)”. Look again to see what changed.")
+    }
+
+    // MARK: scroll
+
+    private func scroll(_ arguments: [String: Any]) async -> AgentToolResult {
+        guard AXIsProcessTrusted() else { return AgentToolResult(text: "Murmur needs Accessibility permission to scroll.", ok: false) }
+        let up = (arguments["direction"] as? String ?? "down").lowercased().hasPrefix("u")
+        let amount: QuickAction.Amount
+        switch (arguments["amount"] as? String ?? "normal").lowercased() {
+        case "bit", "little", "small": amount = .bit
+        case "page": amount = .page
+        case "lot", "far", "more": amount = .lot
+        case "top", "bottom", "end", "edge": amount = .edge
+        default: amount = .normal
+        }
+        guard let window = Scroller.frontWindow() else { return AgentToolResult(text: "There's no window in front to scroll.", ok: false) }
+        activity(up ? "Scrolling up" : "Scrolling down")
+        if amount == .edge {
+            AgentInput.press(up ? 126 : 125, .maskCommand)
+        } else {
+            var area = window.frame
+            if let number = arguments["element"] as? Int, let node = reader.nodes[number],
+               let frame = ScreenReader.frame(node.element) ?? node.frame { area = frame }
+            guard await handsFree() else { return Self.busyHands("scroll") }
+            let pixels = Scroller.distance(amount, windowHeight: area.height)
+            await Scroller.scroll(up ? -pixels : pixels, at: CGPoint(x: area.midX, y: area.midY), inside: area)
+        }
+        try? await Task.sleep(for: .milliseconds(250))
+        guard let front = NSWorkspace.shared.frontmostApplication else { return AgentToolResult(text: "Scrolled.") }
+        return AgentToolResult(text: "Scrolled \(up ? "up" : "down").\n\nScreen now:\n" + reader.read(front, maxLines: 160, maxCharacters: 7_000))
+    }
+
+    /// Waits for you to let go of the mouse and keyboard before Murmur uses them. True when clear.
+    private func handsFree() async -> Bool {
+        if await waitForHands(0) { return true }
+        activity("Waiting for you to let go of the mouse")
+        return await waitForHands(4)
+    }
+
+    static func busyHands(_ what: String) -> AgentToolResult {
+        AgentToolResult(text: "The user is using the mouse or keyboard, so Murmur didn't \(what). Wait a moment and try again, or use a way that doesn't need the pointer (a numbered button from look, applescript, or a murmur command).", ok: false)
     }
 
     // MARK: typing
@@ -677,6 +931,8 @@ final class AgentToolbox {
             }
             try? await Task.sleep(for: .milliseconds(150))
         }
+        // Typing goes where the text cursor is: not while you're typing or clicking somewhere yourself.
+        guard await handsFree() else { return Self.busyHands("type") }
         activity("Typing")
         if replace, let (code, flags) = AgentInput.chord("cmd+a") {
             AgentInput.press(code, flags)
@@ -708,6 +964,7 @@ final class AgentToolbox {
                 return AgentToolResult(text: "The user said not to press Return.", ok: false)
             }
         }
+        guard await handsFree() else { return Self.busyHands("press \(keys)") }
         activity("Pressing \(keys)")
         for (code, flags) in parsed {
             AgentInput.press(code, flags)

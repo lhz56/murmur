@@ -80,6 +80,33 @@ func check(_ condition: @autoclosure () -> Bool, _ message: String, line: Int = 
         check(AgentSession.withoutEcho("up eighteen percent best month yet open the second one", of: "Up eighteen percent, best month yet.") == "open the second one", "echo removed")
         check(AgentSession.withoutEcho("open the second one", of: "Up eighteen percent, best month yet.") == "open the second one", "no echo, kept")
         check(AgentSession.withoutEcho("open youtube", of: "") == "open youtube", "nothing said, kept")
+        // Quick actions: exact phrases only, with the polite bits taken off.
+        check(QuickAction.parse("scroll down") == .scroll(.down, .normal), "scroll down")
+        check(QuickAction.parse("Hey Murmur, can you scroll down a bit please?") == .scroll(.down, .bit), "polite scroll")
+        check(QuickAction.parse("scroll the page up a lot") == .scroll(.up, .lot), "scroll the page up a lot")
+        check(QuickAction.parse("page down") == .scroll(.down, .page), "page down")
+        check(QuickAction.parse("go to the top") == .scroll(.up, .edge), "top")
+        check(QuickAction.parse("a little more") == .more, "a little more")
+        check(QuickAction.parse("scroll down to the comments") == nil, "a longer request goes to the agent")
+        check(QuickAction.parse("go down") == nil, "go down alone is too vague")
+        check(QuickAction.parse("next tab") == .keys("ctrl+tab", title: "Next tab", symbol: "arrow.right.square"), "next tab")
+        check(QuickAction.parse("switch to tab three").map { if case .keys("cmd+3", _, _) = $0 { return true }; return false } == true, "tab three")
+        check(QuickAction.parse("go to the second tab").map { if case .keys("cmd+2", _, _) = $0 { return true }; return false } == true, "second tab")
+        check(QuickAction.parse("click the Search button") == .click("search"), "click by name")
+        check(QuickAction.parse("click it") == nil, "click it is the agent's to work out")
+        check(QuickAction.parse("click on the first result in the list of links") == nil, "a long click goes to the agent")
+        check(QuickAction.parse("show numbers") == .showNumbers, "show numbers")
+        check(QuickAction.parse("click 4", numbersShowing: true) == .pick(4), "click 4 with numbers")
+        check(QuickAction.parse("twelve", numbersShowing: true) == .pick(12), "a spoken number")
+        check(QuickAction.parse("number twenty one") == .pick(21), "number twenty one")
+        check(QuickAction.parse("4") == nil, "a bare number without badges")
+        check(QuickAction.parse("find ferry tickets") == .find("ferry tickets"), "find on page")
+        check(QuickAction.parse("open youtube") == nil, "opening isn't a quick action")
+        check(QuickAction.parse("what's on my screen") == nil, "a question isn't")
+        for chord in ["ctrl+tab", "ctrl+shift+tab", "cmd+[", "cmd+]", "cmd+=", "cmd+-", "cmd+0", "cmd+l", "ctrl+cmd+f", "escape", "shift+tab"] {
+            check(AgentInput.chord(chord) != nil, "the chord \(chord) exists")
+        }
+
         // The pill names what it opens, not an address.
         check(AgentToolbox.displayName("https://www.x.com/home") == "X", "x.com is X")
         check(AgentToolbox.displayName("youtube.com") == "YouTube", "youtube")
@@ -200,6 +227,34 @@ func check(_ condition: @autoclosure () -> Bool, _ message: String, line: Int = 
         await settle()
         check(rigid.interrupted >= 1 && rigid.prompts.count == 2 && rigid.prompts[1].contains("actually open Keynote"), "restarts when it can't steer")
         other.endSession()
+
+        // Clicks through Accessibility: buttons are pressed, text fields focused, the pointer stays put.
+        let press = kAXPressAction as String
+        check(AXHands.plan(role: "AXButton", actions: [press], focusSettable: false) == .press, "a button is pressed")
+        check(AXHands.plan(role: "AXTextField", actions: [], focusSettable: true) == .focus, "a field is focused")
+        check(AXHands.plan(role: "AXTextField", actions: [], focusSettable: false) == .none, "a field that can't take focus gets a real click")
+        check(AXHands.plan(role: "AXGroup", subrole: "AXSearchField", actions: [], focusSettable: true) == .focus, "a search field by subrole")
+        check(AXHands.plan(role: "AXGroup", actions: [press], focusSettable: false) == .none, "a pressable parent group isn't pressed")
+        check(AXHands.plan(role: "AXGroup", actions: [press], focusSettable: false, exact: true) == .press, "the exact element is pressed, as before")
+        check(AXHands.plan(role: "AXButton", actions: [], focusSettable: false) == .none, "a button without press gets a real click")
+
+        // Your hands win: what counts as you using the mouse or keyboard.
+        check(HandsWatch.isYou(.keyDown, keyCode: 0, userData: 0), "typing counts")
+        check(HandsWatch.isYou(.mouseMoved, keyCode: 0, userData: 0) && HandsWatch.isYou(.leftMouseDown, keyCode: 0, userData: 0), "the mouse counts")
+        check(!HandsWatch.isYou(.keyDown, keyCode: 0, userData: HandsWatch.marker), "Murmur's own keys don't")
+        check(!HandsWatch.isYou(.keyDown, keyCode: 49, userData: 0) && !HandsWatch.isYou(.keyDown, keyCode: 125, userData: 0),
+              "Space + ↓ (talking to the agent) doesn't")
+        check(!HandsWatch.isYou(.keyDown, keyCode: 53, userData: 0), "Esc doesn't (it stops the job anyway)")
+        check(!HandsWatch.isYou(.flagsChanged, keyCode: 59, userData: 0), "Control alone (dictation) doesn't")
+        check(HandsWatch.isIdle(lastInput: 0, now: 100, quiet: 0.6), "idle before any input")
+        check(!HandsWatch.isIdle(lastInput: 99.8, now: 100, quiet: 0.6) && HandsWatch.isIdle(lastInput: 99, now: 100, quiet: 0.6), "idle after a quiet moment")
+
+        // While you're using the mouse or keyboard, the agent doesn't press keys; it says why.
+        let hands = AgentToolbox()
+        var handWaits: [TimeInterval] = []
+        hands.waitForHands = { timeout in handWaits.append(timeout); return false }
+        let busy = await hands.run("press_keys", ["keys": "cmd+c"])
+        check(!busy.ok && busy.text.contains("using the mouse or keyboard") && handWaits == [0, 4], "keys wait for your hands, then give up")
 
         print("PASS: agent cards, approvals by voice and click, steering, Esc, tool guards and tool specs")
     }

@@ -38,6 +38,8 @@ final class AgentSession: ObservableObject {
     @Published private(set) var cards: [AgentCard] = []
     @Published private(set) var approval: Approval?
     @Published private(set) var micOpen = false
+    /// The symbol for something done on the spot ("arrow.down" after a scroll), shown in the pill.
+    @Published private(set) var mark: String?
     @Published private(set) var working = false
     /// Space + ↓ talks to the agent (on) or to the classic Ask (off).
     @Published var enabled: Bool { didSet { defaults.set(enabled, forKey: "agentEnabled"); if !enabled { endSession() } } }
@@ -46,6 +48,8 @@ final class AgentSession: ObservableObject {
 
     let assistant: AssistantCenter
     let toolbox = AgentToolbox()
+    /// Scrolling, tabs, shortcuts, clicking by name and by number: done here, no AI.
+    let quick = QuickRunner()
 
     // Wired by AppModel and AppDelegate.
     var startListening: (() async throws -> Void)?
@@ -105,6 +109,9 @@ final class AgentSession: ObservableObject {
         toolbox.confirm = { [weak self] question, button, card in
             await self?.askApproval(question, button: button, card: card) ?? false
         }
+        quick.confirm = { [weak self] question, button in await self?.askApproval(question, button: button, card: nil) ?? false }
+        quick.typeText = { [weak self] words in await self?.toolbox.typeText?(words) ?? "Murmur is closing." }
+        quick.clearPointer = { [weak self] in self?.clearPointer?() }
     }
 
     // MARK: The key
@@ -169,6 +176,7 @@ final class AgentSession: ObservableObject {
         if micOpen { micOpen = false; Task { await cancelListening?() } }
         assistant.stopSpeaking()
         toolbox.reset()
+        quick.badges.hide()
         clearPointer?()
         held = false; released = false; working = false
         phase = .off
@@ -244,7 +252,7 @@ final class AgentSession: ObservableObject {
             micOpen = true
             if !working { phase = .listening }
             let opened = Date()
-            var lastText = "", changed = opened, loud = Date.distantPast, spoke = false
+            var lastText = "", changed = opened, loud = Date.distantPast, spoke = false, fast = false
             while !Task.isCancelled, phase != .off {
                 try? await Task.sleep(for: .milliseconds(100))
                 // Murmur's own voice, heard through the speakers, isn't you.
@@ -264,6 +272,8 @@ final class AgentSession: ObservableObject {
                 // Done talking: the words stopped changing and the room went quiet. In a noisy room
                 // (a fan, music) the words alone decide, a little later.
                 let still = Date().timeIntervalSince(changed), quiet = Date().timeIntervalSince(loud)
+                // A short command Murmur does itself ("scroll down", "next tab", "click 4") goes as soon as you stop.
+                if spoke, still > 0.38, quiet > 0.3, isQuick(text) { fast = true; break }
                 if spoke, still > 0.9, quiet > 0.6 || still > 1.8 { break }
                 if spoke, Date().timeIntervalSince(opened) > 45 { break }
                 // Nothing said and nothing to wait for: the microphone closes. It stays open while
@@ -281,11 +291,28 @@ final class AgentSession: ObservableObject {
                 return
             }
             let spoken = lastSpoken
-            let words = Self.withoutEcho(((try? await finishListening?()) ?? "").trimmingCharacters(in: .whitespacesAndNewlines), of: spoken)
+            var words: String
+            if fast {
+                // What was heard live is enough for a short command: no second pass over the audio.
+                words = lastText
+                await cancelListening?()
+            } else {
+                words = Self.withoutEcho(((try? await finishListening?()) ?? "").trimmingCharacters(in: .whitespacesAndNewlines), of: spoken)
+            }
             micOpen = false; heard = ""
             guard !words.isEmpty, phase != .off else { continue }
             lastSpoken = ""
             await dispatch(words)
+        }
+    }
+
+    /// A short, exact command that Murmur runs itself, safe to send the moment you pause.
+    private func isQuick(_ text: String) -> Bool {
+        guard !working, approval == nil, let action = QuickAction.parse(text, numbersShowing: quick.numbersShowing) else { return false }
+        switch action {
+        case .more: return quick.canContinue
+        case .click, .find: return false   // a name can go on ("click search and type…")
+        default: return true
         }
     }
 
@@ -325,11 +352,25 @@ final class AgentSession: ObservableObject {
             turnTask?.cancel()
             await turnTask?.value
         }
+        // "Scroll down", "next tab", "click Search", "show numbers": done here, at once.
+        if !working, let action = QuickAction.parse(words, numbersShowing: quick.numbersShowing) {
+            let started = Date()
+            if let outcome = await quick.run(action) {
+                RequestTrace.log("quick: \(outcome.text) in \(RequestTrace.ms(since: started))")
+                caption = outcome.text; reply = outcome.text; mark = outcome.symbol
+                record?(words, outcome.text, outcome.ok)
+                listenUntil = outcome.awaitsNumber ? Date().addingTimeInterval(25) : Date()
+                if phase != .off { phase = micOpen ? .listening : .idle }
+                if outcome.awaitsNumber, autoListen, listenTask == nil { listen() }
+                scheduleIdleEnd()
+                return
+            }
+        }
         // "Open Spotify", "pause", "volume 30": done right away, no AI round trip.
         if !working, let commands = toolbox.commands, let quick = commands.instant(words) {
             RequestTrace.log("instant: \(quick.title)")
             let outcome = await commands.runInstant(quick, text: words)
-            caption = outcome.text; reply = outcome.text
+            caption = outcome.text; reply = outcome.text; mark = outcome.ok ? "checkmark" : nil
             if outcome.ok { listenUntil = Date() } else { voice(Self.short(outcome.text)) }
             if phase != .off { phase = micOpen ? .listening : .idle }
             scheduleIdleEnd()
@@ -342,7 +383,7 @@ final class AgentSession: ObservableObject {
         let brain = currentBrain()
         idleTask?.cancel()
         working = true
-        activity = "Thinking"; caption = "Thinking"; reply = ""
+        activity = "Thinking"; caption = "Thinking"; reply = ""; mark = nil
         pendingSay = nil; failedTurn = false; lastDone = ""
         if phase != .listening { phase = .working }
         let prompt = Self.prompt(words, screen: toolbox.glance())
@@ -499,7 +540,8 @@ final class AgentSession: ObservableObject {
 
     /// For the screen renders: a session part-way through.
     func seed(phase: Phase, heard: String = "", request: String = "", reply: String = "", activity: String = "",
-              cards: [AgentCard] = [], approval: Approval? = nil, working: Bool = false) {
+              cards: [AgentCard] = [], approval: Approval? = nil, working: Bool = false, mark: String? = nil) {
+        self.mark = mark
         self.phase = phase; self.heard = heard; self.request = request; self.reply = reply; self.activity = activity
         self.caption = working ? (activity.isEmpty ? reply : activity) : reply
         self.cards = cards; self.approval = approval; self.working = working
